@@ -1,0 +1,16 @@
+[package]
+name = "simpleapi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Local OpenAI-compatible API gateway with ordered provider fallback and quota-aware cooldowns"
+publish = false
+
+# Intentionally no third-party dependencies: the gateway is std-only so it
+# builds offline with a plain Rust toolchain (cargo build --offline works).
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
