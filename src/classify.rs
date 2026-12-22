@@ -50,7 +50,13 @@ impl Failure {
     }
 }
 
-/// Classify an upstream attempt.
+/// Classify an upstream attempt (no extra quota patterns).
+pub fn classify(curl_exit: i32, status: u16, body: &[u8]) -> Option<Failure> {
+    classify_with(curl_exit, status, body, &[])
+}
+
+/// Classify an upstream attempt, also matching `extra_quota_patterns`
+/// (case-insensitive substrings) as quota errors on 402/403/429 responses.
 ///
 /// * `curl_exit` — nonzero when the transport itself failed (no usable HTTP
 ///   status); `0` when an HTTP response was received.
@@ -59,7 +65,12 @@ impl Failure {
 ///
 /// Returns `None` for successful (2xx) responses; callers handle success
 /// before classifying, but the case is covered for completeness.
-pub fn classify(curl_exit: i32, status: u16, body: &[u8]) -> Option<Failure> {
+pub fn classify_with(
+    curl_exit: i32,
+    status: u16,
+    body: &[u8],
+    extra_quota_patterns: &[String],
+) -> Option<Failure> {
     if curl_exit != 0 {
         return Some(Failure::Connection);
     }
@@ -71,7 +82,7 @@ pub fn classify(curl_exit: i32, status: u16, body: &[u8]) -> Option<Failure> {
         401 => Failure::Auth,
         402 => Failure::Quota, // Payment Required: billing quota
         403 => {
-            if quota_like(status, body) {
+            if quota_like(status, body, extra_quota_patterns) {
                 Failure::Quota
             } else {
                 Failure::Auth
@@ -80,7 +91,7 @@ pub fn classify(curl_exit: i32, status: u16, body: &[u8]) -> Option<Failure> {
         404 => Failure::NotFound,
         408 => Failure::Connection,
         429 => {
-            if quota_like(status, body) {
+            if quota_like(status, body, extra_quota_patterns) {
                 Failure::Quota
             } else {
                 Failure::RateLimit
@@ -98,10 +109,15 @@ fn status_implies_quota(status: u16, body: &[u8]) -> bool {
     matches!(status, 402 | 403 | 429) && contains_ci(body, "quota")
 }
 
-/// Quota-like when the body matches a known daily/quota phrasing, or when a
+/// Quota-like when the body matches a known daily/quota phrasing, a
+/// user-configured pattern (`server.quota_patterns`), or when a
 /// quota-sensitive status (402/403/429) explicitly mentions a quota.
-fn quota_like(status: u16, body: &[u8]) -> bool {
-    is_quota_message(body) || status_implies_quota(status, body)
+fn quota_like(status: u16, body: &[u8], extra_patterns: &[String]) -> bool {
+    is_quota_message(body)
+        || status_implies_quota(status, body)
+        || extra_patterns
+            .iter()
+            .any(|p| !p.is_empty() && contains_ci(body, p))
 }
 
 /// Curated patterns that indicate a *daily* (or otherwise persistent usage)
@@ -165,7 +181,7 @@ pub fn contains_ci(hay: &[u8], needle: &str) -> bool {
         if hay[start..start + n.len()]
             .iter()
             .zip(n.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
         {
             return true;
         }
@@ -271,6 +287,30 @@ mod tests {
         assert!(!contains_ci(b"hello", "world"));
         assert!(!contains_ci(b"hi", "hello"));
         assert!(contains_ci(b"hello", ""));
+    }
+
+    #[test]
+    fn extra_quota_patterns_are_configurable() {
+        let body = br#"{"error":{"message":"plumbus budget exhausted for today"}}"#;
+        // Built-in detection does not know this wording -> plain rate limit.
+        assert_eq!(classify(0, 429, body), Some(Failure::RateLimit));
+        // With a user-configured pattern it becomes a quota error.
+        let extra = vec!["plumbus budget".to_string()];
+        assert_eq!(
+            classify_with(0, 429, body, &extra),
+            Some(Failure::Quota)
+        );
+        // Case-insensitive.
+        let extra = vec!["PLUMBUS Budget".to_string()];
+        assert_eq!(
+            classify_with(0, 403, body, &extra),
+            Some(Failure::Quota)
+        );
+        // Patterns only apply to quota-sensitive statuses.
+        assert_eq!(
+            classify_with(0, 500, body, &extra),
+            Some(Failure::ServerError)
+        );
     }
 
     #[test]

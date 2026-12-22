@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::classify::{self, Failure};
-use crate::config::{Config, RouteEntry};
+use crate::config::{Config, CooldownScope, RouteEntry};
 use crate::cooldown::Cooldown;
 use crate::jsonutil;
 use crate::log;
@@ -19,6 +19,16 @@ pub struct AppState {
 }
 
 const CHAT_SUFFIX: &str = "/chat/completions";
+
+/// Which cooldown key an entry maps to. With `cooldown_scope = "provider"`
+/// every model of a provider shares one key, so a daily limit on any of them
+/// skips the whole provider.
+fn cooldown_key<'a>(scope: CooldownScope, provider: &'a str, model: &'a str) -> (&'a str, &'a str) {
+    match scope {
+        CooldownScope::Provider => (provider, "*"),
+        CooldownScope::Model => (provider, model),
+    }
+}
 
 pub fn handle_conn(mut conn: Conn, state: Arc<AppState>) {
     let max_body = state.config.server.max_body_mb.saturating_mul(1024 * 1024);
@@ -259,7 +269,10 @@ fn chat_completions(
     // we try anyway (cooldowns are heuristics; availability wins).
     let active: Vec<&RouteEntry> = entries
         .iter()
-        .filter(|e| !state.cooldown.is_cooling(&e.provider, &e.model))
+        .filter(|e| {
+            let (cp, cm) = cooldown_key(state.config.server.cooldown_scope, &e.provider, &e.model);
+            !state.cooldown.is_cooling(cp, cm)
+        })
         .collect();
     let active: Vec<&RouteEntry> = if active.is_empty() {
         entries.iter().collect()
@@ -417,13 +430,15 @@ fn chat_completions(
         let failure = if curl_exit != 0 {
             Failure::Connection
         } else {
-            classify::classify(0, status, &err_body).unwrap_or(Failure::ServerError)
+            classify::classify_with(0, status, &err_body, &state.config.server.quota_patterns)
+                .unwrap_or(Failure::ServerError)
         };
 
         match failure {
             Failure::Quota => {
                 let cd = state.config.server.cooldown_secs;
-                state.cooldown.penalize(&entry.provider, &entry.model, cd);
+                let (cp, cm) = cooldown_key(state.config.server.cooldown_scope, &entry.provider, &entry.model);
+                state.cooldown.penalize(cp, cm, cd);
                 let msg = format!(
                     "quota-like error (HTTP {status}, cooling down for {cd}s)"
                 );
@@ -496,7 +511,10 @@ fn chat_completions(
         // Best-effort Retry-After: the longest remaining cooldown among entries.
         let retry = entries
             .iter()
-            .map(|e| state.cooldown.remaining_secs(&e.provider, &e.model))
+            .map(|e| {
+                let (cp, cm) = cooldown_key(state.config.server.cooldown_scope, &e.provider, &e.model);
+                state.cooldown.remaining_secs(cp, cm)
+            })
             .max()
             .unwrap_or(0);
         if retry > 0 {

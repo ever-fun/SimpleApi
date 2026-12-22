@@ -102,14 +102,25 @@ fn main() {
         }
     }
 
+    let scope = match config.server.cooldown_scope {
+        simpleapi::config::CooldownScope::Model => "model",
+        simpleapi::config::CooldownScope::Provider => "provider",
+    };
     println!("simpleapi config: {}", args.config.display());
     println!(
-        "  server:          bind={}  cooldown={}s  timeout={}s  max_body={}MB",
+        "  server:          bind={}  cooldown={}s (scope={})  timeout={}s  max_body={}MB",
         config.server.bind,
         config.server.cooldown_secs,
+        scope,
         config.server.upstream_timeout_secs,
         config.server.max_body_mb
     );
+    if !config.server.quota_patterns.is_empty() {
+        println!(
+            "  quota_patterns:  {} custom phrase(s)",
+            config.server.quota_patterns.len()
+        );
+    }
     println!("  providers:       {}", config.providers.len());
     for (name, p) in &config.providers {
         let state = if key_present(&p.api_key_env) {

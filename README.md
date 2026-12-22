@@ -9,14 +9,14 @@ exhausted free-tier quota doesn't stop your work.
 
 ```
 client (OpenAI SDK)
-      │  POST /v1/chat/completions   model = "llama-3.3-70b"
+      │  POST /v1/chat/completions   model = "gpt-oss-120b"
       ▼
 ┌──────────────────────────────────────────────────────────────┐
 │ SimpleApi                                                   │
-│  1. groq:llama-3.3-70b-versatile      → 429 rate limited     │
-│  2. cerebras:llama-3.3-70b            → daily quota exceeded │
-│     (skipped for cooldown_secs)                             │
-│  3. openrouter:meta-llama/...          → 200 OK ─────────────┼──► client
+│  1. groq:openai/gpt-oss-120b            → 429 rate limited  │
+│  2. openrouter:openai/gpt-oss-120b:free  → daily limit hit  │
+│     (provider skipped for cooldown_secs)                    │
+│  3. nvidia:openai/gpt-oss-120b           → 200 OK ──────────┼──► client
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -26,8 +26,9 @@ client (OpenAI SDK)
   non-streaming), `GET /v1/models`, `GET /health`.
 - **Ordered fallback** per model alias — configurable in `config.toml`.
 - **Quota-aware cooldowns**: common daily-quota error messages put that
-  provider/model on a configurable cooldown; later requests skip it until it
-  expires.
+  provider/model — or, with `cooldown_scope = "provider"`, the entire
+  provider — on a configurable cooldown; later requests skip it until it
+  expires, so the alias automatically switches to the next provider.
 - **Model rewriting**: your alias is swapped for the real upstream model name
   on every attempt; the rest of the request body passes through untouched.
 - **Keys stay out of source control**: providers read API keys from
@@ -45,14 +46,15 @@ client (OpenAI SDK)
 ## Quick start
 
 ```bash
-# 1. Configure
+# 1. Configure (the sample is focused on no-card FREE tiers)
 cp config.example.toml config.toml
 $EDITOR config.toml            # base URLs, aliases, fallback order
 
 # 2. Provide API keys (environment variables, never committed)
-export DEEPSEEK_API_KEY=sk-...
 export GROQ_API_KEY=gsk_...
-# ...one variable per provider, named by api_key_env in config.toml
+export OPENROUTER_API_KEY=sk-or-...
+# ...one variable per provider, named by api_key_env in config.toml.
+# Providers without an exported key are simply skipped.
 
 # 3. Validate, build, run
 cargo run --release -- --check # prints the parsed config + missing keys
@@ -61,8 +63,19 @@ cargo run --release            # serves http://127.0.0.1:8080 by default
 # 4. Use it with any OpenAI client
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"llama-3.3-70b","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"gpt-oss-120b","messages":[{"role":"user","content":"hi"}]}'
 ```
+
+### Free models
+
+`config.example.toml` ships with the no-credit-card free tiers known as of
+**December 2026** — Groq (gpt-oss / qwen3.8), OpenRouter `:free` models and
+its `openrouter/free` router, Google AI Studio's Gemini free tier, and
+NVIDIA's API Catalog credits. Free lists rotate often: verify current models
+and limits on each provider's console, and add your own `[providers.*]` /
+`[models]` entries — anything with a base URL + key works. Because each alias
+is an ordered fallback chain, hitting one provider's daily limit simply
+moves the request to the next free provider until the cooldown expires.
 
 Point your SDK at the gateway by overriding the base URL, e.g.:
 
@@ -84,10 +97,12 @@ integers, booleans, and arrays of strings. (Inline tables `{…}` and
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `bind` | `127.0.0.1:8080` | Listen address |
-| `cooldown_secs` | `3600` | How long a provider/model is skipped after a quota-like error (`0` disables) |
+| `cooldown_secs` | `3600` | How long a cooldown lasts after a quota-like error (`0` disables) |
+| `cooldown_scope` | `model` | What a cooldown skips: `"model"` = only the pair that hit the limit; `"provider"` = **the whole provider** (all its models) — use when daily limits are account-wide |
 | `upstream_timeout_secs` | `600` | Per-attempt timeout, incl. streaming |
 | `max_body_mb` | `32` | Max request (and response) body size |
 | `gateway_api_key_env` | *(unset)* | If set, clients must send `Authorization: Bearer <value of this env var>` |
+| `quota_patterns` | `[]` | Extra case-insensitive substrings (matched on 402/403/429 bodies) that count as quota errors — adapt to a provider's unusual wording without code changes |
 
 ### `[providers.<name>]`
 
@@ -106,10 +121,10 @@ first:
 
 ```toml
 [models]
-"llama-3.3-70b" = ["groq:llama-3.3-70b-versatile", "cerebras:llama-3.3-70b"]
+"gpt-oss-120b" = ["groq:openai/gpt-oss-120b", "openrouter:openai/gpt-oss-120b:free"]
 ```
 
-Clients request `"model": "llama-3.3-70b"`; SimpleApi rewrites `model` to the
+Clients request `"model": "gpt-oss-120b"`; SimpleApi rewrites `model` to the
 upstream name on each attempt. Entry order defines the fallback order.
 
 ## Fallback & cooldown behavior
@@ -119,7 +134,7 @@ Each attempt is classified from the upstream result:
 | Upstream result | Examples | Action | Cooldown? |
 | --- | --- | --- | --- |
 | **Rate limit** | HTTP 429 (no quota wording) | try next entry | no |
-| **Daily quota** | 429/403 with *"daily quota"*, *"usage limit"*, *"RESOURCE_EXHAUSTED"*, *"exceeded your quota"*, … ; HTTP 402 | try next entry | **yes** |
+| **Daily quota** | 429/403 with *"daily quota"*, *"usage limit"*, *"RESOURCE_EXHAUSTED"*, *"exceeded your quota"*, … or any of your `server.quota_patterns` ; HTTP 402 | try next entry | **yes** |
 | **Server error** | HTTP 5xx, unexpected 3xx | try next entry | no |
 | **Connection failure** | DNS/connect/TLS/timeout/reset (curl exit ≠ 0) | try next entry | no |
 | **Auth/permission** | HTTP 401/403 (non-quota) | try next entry | no |
@@ -129,9 +144,12 @@ Each attempt is classified from the upstream result:
 
 Details:
 
-- **Cooldowns** are in-memory per (provider, model) and reset on restart. If
-  *every* entry of an alias is cooling down, the gateway tries them anyway
-  (availability beats a heuristic).
+- **Cooldowns** are in-memory and reset on restart. Their *scope* is
+  configurable: `cooldown_scope = "model"` (default) skips only the pair that
+  hit the limit; `cooldown_scope = "provider"` skips **every model of that
+  provider** — the right choice for account-wide daily limits (e.g.
+  OpenRouter's free-model daily cap). If *every* entry of an alias is cooling
+  down, the gateway tries them anyway (availability beats a heuristic).
 - If **all** attempts fail, the client gets a `502` with an OpenAI-style
   error listing every attempt — or a `503` + `Retry-After` when every failure
   was quota-like.
@@ -170,10 +188,11 @@ missing-key skipping, keep-alive, and gateway auth.
 - **Daily-quota detection depends on how each provider reports quota
   errors.** SimpleApi matches a curated list of common phrasings (see
   `src/classify.rs`, `is_quota_message`) plus a rule that a 402/403/429 whose
-  body mentions "quota" counts as quota. Providers that report daily limits
-  only in a web portal, or with unusual wording, will be treated as plain
-  rate limits (still fall back, but no cooldown). Tune
-  `is_quota_message` for your providers.
+  body mentions "quota" counts as quota. For providers with unusual wording,
+  add phrases to `server.quota_patterns` — no code changes needed. Providers
+  that report daily limits only in a web portal (no error at all) cannot be
+  detected: they will be treated as ordinary rate limits (still fall back,
+  but no cooldown).
 - **Upstream HTTPS goes through the system `curl`** (one process per
   attempt). This keeps the gateway dependency-free and auditable, at the cost
   of ~few ms process startup per attempt and a hard requirement that `curl`

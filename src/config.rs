@@ -50,12 +50,23 @@ fn display(parts: &[&str]) -> String {
 // Typed configuration
 // ---------------------------------------------------------------------------
 
+/// What a quota cooldown skips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CooldownScope {
+    /// Skip only the (provider, model) pair that hit the limit.
+    Model,
+    /// Skip the ENTIRE provider (all its models) — for account-wide daily
+    /// limits.
+    Provider,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerCfg {
     pub bind: String,
-    /// How long a provider/model pair is skipped after a quota-like error.
-    /// `0` disables the cooldown (the pair is retried on every request).
+    /// How long a cooldown lasts (seconds). `0` disables cooldowns.
     pub cooldown_secs: u64,
+    /// Which entries a quota cooldown skips (see [`CooldownScope`]).
+    pub cooldown_scope: CooldownScope,
     /// Per-attempt upstream timeout in seconds (applies to the whole attempt,
     /// including streaming responses).
     pub upstream_timeout_secs: u64,
@@ -64,6 +75,10 @@ pub struct ServerCfg {
     /// If set, clients must send `Authorization: Bearer <value of this env var>`
     /// on `/v1/*` endpoints.
     pub gateway_api_key_env: Option<String>,
+    /// Extra case-insensitive substrings that count as quota errors on
+    /// 402/403/429 responses — lets you adapt to a provider's unusual
+    /// wording without touching code.
+    pub quota_patterns: Vec<String>,
 }
 
 impl Default for ServerCfg {
@@ -71,9 +86,11 @@ impl Default for ServerCfg {
         Self {
             bind: "127.0.0.1:8080".to_string(),
             cooldown_secs: 3600,
+            cooldown_scope: CooldownScope::Model,
             upstream_timeout_secs: 600,
             max_body_mb: 32,
             gateway_api_key_env: None,
+            quota_patterns: Vec::new(),
         }
     }
 }
@@ -211,16 +228,52 @@ fn build_config(flat: &BTreeMap<String, Val>) -> CfgResult<Config> {
     server.gateway_api_key_env =
         get_opt_str(flat, &["server", "gateway_api_key_env"])?.map(str::to_string);
 
+    server.cooldown_scope = match get_opt_str(flat, &["server", "cooldown_scope"])? {
+        Some("model") => CooldownScope::Model,
+        Some("provider") => CooldownScope::Provider,
+        Some(other) => {
+            return err(format!(
+                "server.cooldown_scope must be \"model\" or \"provider\" (got `{other}`)"
+            ))
+        }
+        None => CooldownScope::Model,
+    };
+
+    server.quota_patterns = match flat.get(&join_key(&["server", "quota_patterns"])) {
+        None => Vec::new(),
+        Some(Val::Arr(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    Val::Str(s) if !s.trim().is_empty() => out.push(s.clone()),
+                    Val::Str(_) => {
+                        return err("server.quota_patterns entries must not be empty strings")
+                    }
+                    _ => {
+                        return err("server.quota_patterns must be an array of strings")
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => return err("server.quota_patterns must be an array of strings"),
+    };
+
     // Unknown [server] keys are likely typos -> reject.
     for (parts, _) in sub_keys(flat, &["server"]) {
         let strs: Vec<&str> = parts.iter().map(String::as_str).collect();
         match strs.as_slice() {
-            ["bind"] | ["cooldown_secs"] | ["upstream_timeout_secs"] | ["max_body_mb"]
-            | ["gateway_api_key_env"] => {}
+            ["bind"]
+            | ["cooldown_secs"]
+            | ["cooldown_scope"]
+            | ["upstream_timeout_secs"]
+            | ["max_body_mb"]
+            | ["gateway_api_key_env"]
+            | ["quota_patterns"] => {}
             other => {
                 return err(format!(
-                    "unknown config key `server.{}` (known: bind, cooldown_secs, \
-                     upstream_timeout_secs, max_body_mb, gateway_api_key_env)",
+                    "unknown config key `server.{}` (known: bind, cooldown_secs, cooldown_scope, \
+                     upstream_timeout_secs, max_body_mb, gateway_api_key_env, quota_patterns)",
                     other.join(".")
                 ))
             }
@@ -1116,6 +1169,75 @@ x = ["p:y"]
         )
         .unwrap_err();
         assert!(e.0.contains("nested"), "got: {}", e.0);
+    }
+
+    #[test]
+    fn cooldown_scope_and_quota_patterns_parsed() {
+        let cfg = Config::parse(
+            r#"
+[server]
+cooldown_scope = "provider"
+quota_patterns = ["plumbus budget", "zork limit"]
+[providers.p]
+base_url = "http://x/v1"
+api_key_env = "K"
+[models]
+m = ["p:x"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.server.cooldown_scope, CooldownScope::Provider);
+        assert_eq!(
+            cfg.server.quota_patterns,
+            vec!["plumbus budget".to_string(), "zork limit".to_string()]
+        );
+        // Defaults when omitted.
+        let cfg = Config::parse(
+            r#"
+[providers.p]
+base_url = "http://x/v1"
+api_key_env = "K"
+[models]
+m = ["p:x"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.server.cooldown_scope, CooldownScope::Model);
+        assert!(cfg.server.quota_patterns.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_cooldown_scope() {
+        let e = Config::parse(
+            r#"
+[server]
+cooldown_scope = "everything"
+[providers.p]
+base_url = "http://x/v1"
+api_key_env = "K"
+[models]
+m = ["p:x"]
+"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("cooldown_scope"), "got: {}", e.0);
+    }
+
+    #[test]
+    fn rejects_non_string_quota_patterns() {
+        let e = Config::parse(
+            r#"
+[server]
+quota_patterns = ["ok", 42]
+[providers.p]
+base_url = "http://x/v1"
+api_key_env = "K"
+[models]
+m = ["p:x"]
+"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("quota_patterns"), "got: {}", e.0);
     }
 
     #[test]
