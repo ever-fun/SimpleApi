@@ -1,4 +1,4 @@
-# SimpleApi configuration — SAMPLE.
+# SimpleApi configuration — SAMPLE (free-model focused).
 #
 # Copy this file to `config.toml` and edit it for your providers:
 #
@@ -7,18 +7,40 @@
 # `config.toml` is gitignored. API keys are NEVER stored here: every provider
 # reads its key from an environment variable named by `api_key_env`, e.g.
 #
-#     export DEEPSEEK_API_KEY=sk-...
+#     export GROQ_API_KEY=gsk_...
+#
+# IMPORTANT: only providers whose keys are actually exported are used —
+# requests skip any provider with a missing/empty key and fall through to the
+# next entry, so you can configure more providers than you have keys for.
 #
 # Run `simpleapi --check` to validate the file before starting.
+#
+# The providers below are the no-credit-card free tiers known as of
+# December 2026 (free lists rotate — verify against each provider's console):
+#   * Groq       — free Developer plan: gpt-oss-120b/20b, qwen3.8-27b
+#                  (~30 req/min, ~1000 req/day per model)
+#   * OpenRouter — models ending in `:free` (20 req/min, 50 req/day,
+#                  1000/day after a one-time $10 credit purchase)
+#   * Google     — AI Studio free tier for Gemini Flash / Gemma models
+#                  (per-project daily caps; see ai.google.dev for current IDs)
+#   * NVIDIA     — API Catalog free developer credits (~1000 requests)
 
 [server]
 # Address the gateway listens on. 127.0.0.1 keeps it local-only; use
 # 0.0.0.0:8080 only if you need LAN access (and put auth in front!).
 bind = "127.0.0.1:8080"
 
-# After a daily-quota-like error, skip that provider/model for this long
-# (seconds). 0 disables cooldowns.
+# After a daily-quota-like error, skip the target for this long (seconds).
+# Free tiers reset their daily caps at a provider-specific time (e.g. Gemini
+# at midnight Pacific); 3600 retries hourly, set 86400 to wait a full day.
+# 0 disables cooldowns.
 cooldown_secs = 3600
+
+# What a quota cooldown skips:
+#   "model"    — only the (provider, model) pair that hit the limit
+#   "provider" — the ENTIRE provider (all its models) — recommended when the
+#                daily limit is account-wide, as with OpenRouter free models
+cooldown_scope = "provider"
 
 # Per-attempt upstream timeout (seconds), applied to the whole attempt
 # including streaming responses.
@@ -27,6 +49,11 @@ upstream_timeout_secs = 600
 # Maximum accepted request body size (megabytes).
 max_body_mb = 32
 
+# Extra quota-detection phrases (case-insensitive substrings, matched on
+# 402/403/429 responses). Add your providers' unusual wording here — see
+# src/classify.rs for the built-in list.
+# quota_patterns = ["your provider's quota wording"]
+
 # Optional: require clients to authenticate to the GATEWAY itself.
 # If set, clients must send `Authorization: Bearer <value>` where <value> is
 # the value of this environment variable.
@@ -34,11 +61,12 @@ max_body_mb = 32
 
 # ---------------------------------------------------------------------------
 # Providers: each has its own base URL and API-key environment variable.
+# Add your own — anything with a base URL + key works (free or paid).
 # ---------------------------------------------------------------------------
 
-[providers.deepseek]
-base_url = "https://api.deepseek.com/v1"
-api_key_env = "DEEPSEEK_API_KEY"
+[providers.groq]
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
 
 [providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
@@ -48,46 +76,51 @@ api_key_env = "OPENROUTER_API_KEY"
 HTTP-Referer = "https://github.com/ever-fun/SimpleApi"
 X-Title = "SimpleApi"
 
-[providers.groq]
-base_url = "https://api.groq.com/openai/v1"
-api_key_env = "GROQ_API_KEY"
+# Google AI Studio (free tier). The key goes in a custom header.
+[providers.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+api_key_header = "x-goog-api-key"
+api_key_prefix = ""
 
-[providers.cerebras]
-base_url = "https://api.cerebras.ai/v1"
-api_key_env = "CEREBRAS_API_KEY"
-
-[providers.github]
-base_url = "https://models.inference.ai.azure.com/v1"
-api_key_env = "GITHUB_TOKEN"
-
-# For providers whose key goes in a non-standard header:
-# [providers.gemini]
-# base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-# api_key_env = "GEMINI_API_KEY"
-# api_key_header = "x-goog-api-key"
-# api_key_prefix = ""
+# NVIDIA API Catalog (free developer credits).
+[providers.nvidia]
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
 
 # ---------------------------------------------------------------------------
 # Models: alias -> ordered fallback list of "provider:model" entries.
 #
 # The first entry is tried first. If it fails with a rate limit, a daily
 # quota, a server error, or a connection failure, the gateway automatically
-# tries the next entry, and so on.
+# tries the next entry, and so on. When a DAILY LIMIT is hit, the cooldown
+# (cooldown_secs / cooldown_scope) keeps that provider/model out of the
+# rotation until it expires.
 # ---------------------------------------------------------------------------
 
 [models]
-"deepseek-chat" = [
-  "deepseek:deepseek-chat",
-  "openrouter:deepseek/deepseek-chat-v3-0324",
+# Fast open-weight models on the free tiers:
+"gpt-oss-120b" = [
+  "groq:openai/gpt-oss-120b",
+  "openrouter:openai/gpt-oss-120b:free",
+  "nvidia:openai/gpt-oss-120b",
 ]
 
-"llama-3.3-70b" = [
-  "groq:llama-3.3-70b-versatile",
-  "cerebras:llama-3.3-70b",
-  "openrouter:meta-llama/llama-3.3-70b-instruct",
+"qwen3.8-27b" = [
+  "groq:qwen/qwen3.8-27b",
+  "openrouter:qwen/qwen3.8-27b:free",
 ]
 
-"gpt-4o" = [
-  "openrouter:openai/gpt-4o",
-  "github:gpt-4o",
+# Google's free Flash models (check ai.google.dev / AI Studio for the
+# current free model IDs):
+"gemini-flash" = [
+  "gemini:gemini-2.5-flash",
+  "openrouter:openrouter/free",
+]
+
+# OpenRouter's free router auto-picks one of the currently-free models
+# (current list: openrouter.ai/models?price=free):
+"free-anything" = [
+  "openrouter:openrouter/free",
+  "groq:openai/gpt-oss-20b",
 ]

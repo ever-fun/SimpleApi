@@ -376,6 +376,90 @@ fn daily_quota_triggers_cooldown() {
 }
 
 #[test]
+fn custom_quota_pattern_triggers_cooldown() {
+    // Provider uses wording the built-in list does not know; the user added
+    // it to server.quota_patterns.
+    let a = start_mock(json_ok(
+        429,
+        "Too Many Requests",
+        r#"{"error":{"message":"plumbus budget exhausted for today"}}"#,
+    ));
+    let b = start_mock(json_ok(200, "OK", BODY_OK_B));
+    std::env::set_var("IT_PAT_A_KEY", "ka");
+    std::env::set_var("IT_PAT_B_KEY", "kb");
+
+    let gw = start_gateway(&two_provider_config(
+        &a,
+        "IT_PAT_A_KEY",
+        &b,
+        "IT_PAT_B_KEY",
+        "cooldown_secs = 3600\nquota_patterns = [\"plumbus budget\"]",
+    ));
+    let body = r#"{"model":"my-model"}"#;
+
+    let r1 = post_chat(gw, body);
+    assert_eq!(status_of(&r1), 200, "r1: {r1}");
+    assert_eq!(a.hit_count(), 1);
+
+    // Custom pattern matched -> A cooled down -> skipped on the next request.
+    let r2 = post_chat(gw, body);
+    assert_eq!(status_of(&r2), 200, "r2: {r2}");
+    assert_eq!(a.hit_count(), 1, "provider A must be skipped after custom-pattern quota");
+    assert_eq!(b.hit_count(), 2);
+}
+
+#[test]
+fn provider_scope_cooldown_skips_whole_provider() {
+    // Daily limits are often account-wide: with cooldown_scope = "provider",
+    // a quota error on ONE model must skip ALL models of that provider.
+    let a = start_mock(json_ok(
+        429,
+        "Too Many Requests",
+        r#"{"error":{"message":"Daily quota exceeded"}}"#,
+    ));
+    let b = start_mock(json_ok(200, "OK", BODY_OK_B));
+    std::env::set_var("IT_SCOPE_A_KEY", "ka");
+    std::env::set_var("IT_SCOPE_B_KEY", "kb");
+
+    let cfg = format!(
+        r#"
+[server]
+cooldown_secs = 3600
+cooldown_scope = "provider"
+
+[providers.a]
+base_url = "http://{a}/"
+api_key_env = "IT_SCOPE_A_KEY"
+
+[providers.b]
+base_url = "http://{b}/"
+api_key_env = "IT_SCOPE_B_KEY"
+
+[models]
+"one" = ["a:real-a", "b:real-b"]
+"two" = ["a:second-a", "b:second-b"]
+"#,
+        a = a.addr,
+        b = b.addr,
+    );
+    let gw = start_gateway(&cfg);
+
+    let r1 = post_chat(gw, r#"{"model":"one"}"#);
+    assert_eq!(status_of(&r1), 200, "r1: {r1}");
+    assert_eq!(a.hit_count(), 1);
+
+    // Different alias, same provider A: must be skipped provider-wide.
+    let r2 = post_chat(gw, r#"{"model":"two"}"#);
+    assert_eq!(status_of(&r2), 200, "r2: {r2}");
+    assert!(
+        a.hit_count() == 1,
+        "cooldown_scope=provider must skip provider A for ALL its models, hits={}",
+        a.hit_count()
+    );
+    assert_eq!(b.hit_count(), 2);
+}
+
+#[test]
 fn all_quota_failures_return_503_with_retry_after() {
     let a = start_mock(json_ok(
         429,
