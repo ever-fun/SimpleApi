@@ -1,0 +1,6 @@
+# Never commit real configuration: it may contain provider details.
+# (API keys live in environment variables, but base URLs / routes are private.)
+config.toml
+
+/target
+*.log

@@ -1,0 +1,639 @@
+//! Request handling: routing, authentication, and the ordered-fallback proxy
+//! loop for `/v1/chat/completions`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::classify::{self, Failure};
+use crate::config::{Config, RouteEntry};
+use crate::cooldown::Cooldown;
+use crate::jsonutil;
+use crate::log;
+use crate::server::{Conn, Method, ReadError, Request};
+use crate::upstream;
+
+/// Shared state for all connections.
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub cooldown: Cooldown,
+}
+
+const CHAT_SUFFIX: &str = "/chat/completions";
+
+pub fn handle_conn(mut conn: Conn, state: Arc<AppState>) {
+    let max_body = state.config.server.max_body_mb.saturating_mul(1024 * 1024);
+    // Idle keep-alive connections are reaped after 10 minutes.
+    let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(600)));
+
+    loop {
+        let req = match conn.read_request(max_body) {
+            Ok(Some(r)) => r,
+            Ok(None) => break, // peer closed cleanly
+            Err(ReadError::Closed) => break,
+            Err(ReadError::PayloadTooLarge(_limit)) => {
+                let body = br#"{"error":{"message":"Request body too large","type":"invalid_request_error","code":"payload_too_large"}}"#;
+                let _ = conn.write_response(
+                    413,
+                    "Payload Too Large",
+                    &[("Content-Type".into(), "application/json".into())],
+                    body,
+                    false,
+                );
+                break;
+            }
+            Err(ReadError::BadRequest(msg)) => {
+                let body = format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error","code":"bad_request"}}}}"#,
+                    jsonutil::escape_json(&msg)
+                );
+                let _ = conn.write_response(
+                    400,
+                    "Bad Request",
+                    &[("Content-Type".into(), "application/json".into())],
+                    body.as_bytes(),
+                    false,
+                );
+                break;
+            }
+            Err(ReadError::Io(_)) => break,
+        };
+
+        let keep_alive = req.keep_alive
+            && conn.requests_served < conn.max_requests
+            && !req.header("connection").map(|v| v.eq_ignore_ascii_case("close")).unwrap_or(false);
+
+        if let Err(e) = dispatch(&mut conn, &req, &state, keep_alive) {
+            log::warn(&format!("connection error while responding: {e}"));
+            break;
+        }
+
+        if !keep_alive {
+            break;
+        }
+    }
+    conn.close();
+}
+
+fn dispatch(
+    conn: &mut Conn,
+    req: &Request,
+    state: &AppState,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let path = req.path.as_str();
+
+    // Normalize an optional `/v1` prefix so both `/v1/...` and `/...` work.
+    let normalized = path.strip_prefix("/v1").unwrap_or(path);
+    let normalized = if normalized.is_empty() { "/" } else { normalized };
+
+    match (req.method, normalized) {
+        (Method::Get, "/health") => {
+            conn.write_response(
+                200,
+                "OK",
+                &[("Content-Type".into(), "application/json".into())],
+                br#"{"status":"ok","service":"simpleapi"}"#,
+                keep_alive,
+            )
+        }
+        (Method::Get, "/models") => {
+            if !authorized(req, state)? {
+                return unauthorized(conn, keep_alive);
+            }
+            list_models(conn, state, keep_alive)
+        }
+        (Method::Post, "/chat/completions") => {
+            if !authorized(req, state)? {
+                return unauthorized(conn, keep_alive);
+            }
+            chat_completions(conn, req, state, keep_alive)
+        }
+        (Method::Get | Method::Post, _) | (Method::Other, _) => {
+            let body = format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error","code":"unknown_endpoint"}}}}"#,
+                jsonutil::escape_json(&format!(
+                    "Unknown endpoint {} {}. Supported: POST /v1/chat/completions, GET /v1/models, GET /health",
+                    req.method_str(),
+                    path
+                ))
+            );
+            let status = if matches!(req.method, Method::Get | Method::Post) {
+                404
+            } else {
+                405
+            };
+            let reason = if status == 404 { "Not Found" } else { "Method Not Allowed" };
+            conn.write_response(
+                status,
+                reason,
+                &[("Content-Type".into(), "application/json".into())],
+                body.as_bytes(),
+                keep_alive,
+            )
+        }
+    }
+}
+
+impl Request {
+    fn method_str(&self) -> &'static str {
+        match self.method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Other => "OTHER",
+        }
+    }
+}
+
+/// Optional gateway-level bearer auth (`server.gateway_api_key_env`).
+fn authorized(req: &Request, state: &AppState) -> std::io::Result<bool> {
+    let Some(env_name) = state.config.server.gateway_api_key_env.as_ref() else {
+        return Ok(true);
+    };
+    let expected = match std::env::var(env_name) {
+        Ok(v) if !v.is_empty() => v,
+        _ => {
+            // Misconfigured gateway key: fail closed with a clear log line.
+            log::error(&format!(
+                "server.gateway_api_key_env = {env_name} but the variable is not set — rejecting requests"
+            ));
+            return Ok(false);
+        }
+    };
+    let presented = req
+        .header("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .or_else(|| req.header("authorization"));
+    Ok(presented == Some(expected.as_str()))
+}
+
+fn unauthorized(conn: &mut Conn, keep_alive: bool) -> std::io::Result<()> {
+    conn.write_response(
+        401,
+        "Unauthorized",
+        &[
+            ("Content-Type".into(), "application/json".into()),
+            ("WWW-Authenticate".into(), "Bearer".into()),
+        ],
+        br#"{"error":{"message":"Missing or invalid API key","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+        keep_alive,
+    )
+}
+
+fn list_models(conn: &mut Conn, state: &AppState, keep_alive: bool) -> std::io::Result<()> {
+    let mut data = String::from("[");
+    let mut first = true;
+    for alias in state.config.models.keys() {
+        if !first {
+            data.push(',');
+        }
+        first = false;
+        data.push_str(&format!(
+            r#"{{"id":{},"object":"model","created":0,"owned_by":"simpleapi"}}"#,
+            jsonutil::escape_json(alias)
+        ));
+    }
+    data.push(']');
+    let body = format!(r#"{{"object":"list","data":{data}}}"#);
+    conn.write_response(
+        200,
+        "OK",
+        &[("Content-Type".into(), "application/json".into())],
+        body.as_bytes(),
+        keep_alive,
+    )
+}
+
+/// The heart of the gateway: resolve the alias, then walk the fallback list
+/// until one upstream succeeds.
+fn chat_completions(
+    conn: &mut Conn,
+    req: &Request,
+    state: &AppState,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let body = &req.body;
+
+    if !jsonutil::looks_like_json_object(body) {
+        return error_response(
+            conn,
+            keep_alive,
+            400,
+            "invalid_request_error",
+            "bad_request",
+            "Request body must be a JSON object",
+        );
+    }
+    let Some(alias) = jsonutil::top_level_string(body, "model") else {
+        return error_response(
+            conn,
+            keep_alive,
+            400,
+            "invalid_request_error",
+            "missing_model",
+            "Request body is missing the top-level `model` field",
+        );
+    };
+    let stream = jsonutil::top_level_bool(body, "stream").unwrap_or(false);
+
+    let Some(entries) = state.config.models.get(&alias) else {
+        return error_response(
+            conn,
+            keep_alive,
+            404,
+            "invalid_request_error",
+            "model_not_found",
+            &format!(
+                "The model '{alias}' is not configured. Configured models: {}",
+                state
+                    .config
+                    .models
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    };
+
+    // Skip pairs that are cooling down — unless everything is, in which case
+    // we try anyway (cooldowns are heuristics; availability wins).
+    let active: Vec<&RouteEntry> = entries
+        .iter()
+        .filter(|e| !state.cooldown.is_cooling(&e.provider, &e.model))
+        .collect();
+    let active: Vec<&RouteEntry> = if active.is_empty() {
+        entries.iter().collect()
+    } else {
+        active
+    };
+
+    let started = Instant::now();
+    let mut attempts: Vec<String> = Vec::new();
+    let mut any_attempt = false;
+
+    for (idx, entry) in active.iter().enumerate() {
+        any_attempt = true;
+        let provider = &state.config.providers[&entry.provider];
+        let label = entry.to_string();
+
+        // API key comes from the environment at request time.
+        let api_key = match std::env::var(&provider.api_key_env) {
+            Ok(k) if !k.is_empty() => k,
+            _ => {
+                let msg = format!(
+                    "environment variable {} (provider {}) is not set",
+                    provider.api_key_env, entry.provider
+                );
+                log::warn(&format!(
+                    "attempt {}/{} skipped ({label}): {msg}",
+                    idx + 1,
+                    active.len()
+                ));
+                attempts.push(format!("{label}: {msg}"));
+                continue;
+            }
+        };
+
+        // Rewrite the model field to the upstream model name for this attempt.
+        let upstream_body = if entry.model != alias {
+            jsonutil::replace_top_level_string(body, "model", &entry.model)
+        } else {
+            body.clone()
+        };
+
+        let url = upstream::join_url(&provider.base_url, CHAT_SUFFIX);
+        let mut headers = Vec::new();
+        headers.push(format!(
+            "{}: {}{}",
+            provider.api_key_header,
+            provider.api_key_prefix,
+            sanitize_header_value(&api_key)
+        ));
+        for (k, v) in &provider.headers {
+            headers.push(format!(
+                "{}: {}",
+                sanitize_header_value(k),
+                sanitize_header_value(v)
+            ));
+        }
+
+        let attempt_started = Instant::now();
+        let resp = match upstream::call(&url, &headers, &upstream_body, state.config.server.upstream_timeout_secs)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("connection failure ({e})");
+                log::warn(&format!(
+                    "attempt {}/{} failed for {label}: {msg}",
+                    idx + 1,
+                    active.len()
+                ));
+                attempts.push(format!("{label}: {msg}"));
+                continue;
+            }
+        };
+
+        let status = resp.status;
+        if (200..300).contains(&status) {
+            let via = format!(
+                "{label} (attempt {}, {}ms)",
+                idx + 1,
+                attempt_started.elapsed().as_millis()
+            );
+            if stream {
+                // Once upstream headers say 200 we are committed: streaming
+                // fallback only happens before any bytes are forwarded.
+                return forward_stream(conn, resp, keep_alive, &via);
+            }
+            // Non-stream: buffer first so a truncated transfer can still fall
+            // back to the next provider.
+            let content_type = resp
+                .header("content-type")
+                .unwrap_or("application/json")
+                .to_string();
+            let cache_control = resp.header("cache-control").map(|s| s.to_string());
+            let limit = max_response_bytes(state);
+            match resp.read_body(limit) {
+                Ok((up_body, 0)) => {
+                    log::info(&format!(
+                        "forwarded {} bytes to client via {via}",
+                        up_body.len()
+                    ));
+                    let mut extra = vec![("Content-Type".to_string(), content_type)];
+                    if let Some(cc) = cache_control {
+                        extra.push(("Cache-Control".to_string(), cc));
+                    }
+                    return conn.write_response(200, "OK", &extra, &up_body, keep_alive);
+                }
+                Ok((_, exit)) => {
+                    let msg = format!(
+                        "upstream body truncated (curl exit {exit}) after status {status}"
+                    );
+                    log::warn(&format!(
+                        "attempt {}/{} failed for {label}: {msg}",
+                        idx + 1,
+                        active.len()
+                    ));
+                    attempts.push(format!("{label}: {msg}"));
+                    continue;
+                }
+                Err(upstream::ReadBodyError::TooLarge(_)) => {
+                    let msg = format!("upstream response exceeds size limit ({limit} bytes)");
+                    log::warn(&format!(
+                        "attempt {}/{} failed for {label}: {msg}",
+                        idx + 1,
+                        active.len()
+                    ));
+                    attempts.push(format!("{label}: {msg}"));
+                    continue;
+                }
+                Err(upstream::ReadBodyError::Io(e)) => {
+                    let msg = format!("failed reading upstream response: {e}");
+                    attempts.push(format!("{label}: {msg}"));
+                    continue;
+                }
+            }
+        }
+
+        // Failure: buffer the error body so we can classify it (and forward
+        // request-shaped errors verbatim).
+        let err_limit = 1024 * 1024;
+        let (err_body, curl_exit) = match resp.read_body(err_limit) {
+            Ok(x) => x,
+            Err(upstream::ReadBodyError::TooLarge(_)) => {
+                let msg = "upstream error response too large".to_string();
+                attempts.push(format!("{label}: {msg}"));
+                continue;
+            }
+            Err(upstream::ReadBodyError::Io(e)) => {
+                let msg = format!("failed reading upstream response: {e}");
+                attempts.push(format!("{label}: {msg}"));
+                continue;
+            }
+        };
+
+        // A nonzero curl exit after headers means the transfer broke — treat
+        // it as a connection failure even though we have a status code.
+        let failure = if curl_exit != 0 {
+            Failure::Connection
+        } else {
+            classify::classify(0, status, &err_body).unwrap_or(Failure::ServerError)
+        };
+
+        match failure {
+            Failure::Quota => {
+                let cd = state.config.server.cooldown_secs;
+                state.cooldown.penalize(&entry.provider, &entry.model, cd);
+                let msg = format!(
+                    "quota-like error (HTTP {status}, cooling down for {cd}s)"
+                );
+                log::warn(&format!(
+                    "attempt {}/{} failed for {label}: {msg}",
+                    idx + 1,
+                    active.len()
+                ));
+                attempts.push(format!("{label}: {msg}"));
+            }
+            Failure::BadRequest => {
+                // Request-shaped: return the upstream error to the client
+                // verbatim (status + body), no fallback.
+                log::warn(&format!(
+                    "upstream {label} rejected the request (HTTP {status}); returning error to client"
+                ));
+                let headers_out = upstream_error_headers(&err_body);
+                return conn.write_response(
+                    status,
+                    reason_for(status),
+                    &headers_out,
+                    &err_body,
+                    keep_alive,
+                );
+            }
+            other => {
+                let msg = format!("{} (HTTP {status})", other.label());
+                log::warn(&format!(
+                    "attempt {}/{} failed for {label}: {msg}",
+                    idx + 1,
+                    active.len()
+                ));
+                attempts.push(format!("{label}: {msg}"));
+            }
+        }
+    }
+
+    if !any_attempt {
+        // Unreachable in practice (entries is non-empty).
+        return error_response(
+            conn,
+            keep_alive,
+            500,
+            "server_error",
+            "internal_error",
+            "No upstream attempts available",
+        );
+    }
+
+    // Everything failed: aggregate into an OpenAI-style error object.
+    let detail = attempts.join("; ");
+    let quota_only = !attempts.is_empty()
+        && attempts.iter().all(|a| a.contains("quota-like error"));
+    let (status, reason, code) = if quota_only {
+        (503, "Service Unavailable", "upstream_quota_exceeded")
+    } else {
+        (502, "Bad Gateway", "upstream_unavailable")
+    };
+    let message = format!(
+        "All upstream attempts failed for model '{alias}': {detail}"
+    );
+    log::error(&format!(
+        "giving up on '{alias}' after {} attempt(s) in {}ms",
+        attempts.len(),
+        started.elapsed().as_millis()
+    ));
+
+    let mut extra = vec![("Content-Type".to_string(), "application/json".to_string())];
+    if quota_only {
+        // Best-effort Retry-After: the longest remaining cooldown among entries.
+        let retry = entries
+            .iter()
+            .map(|e| state.cooldown.remaining_secs(&e.provider, &e.model))
+            .max()
+            .unwrap_or(0);
+        if retry > 0 {
+            extra.push(("Retry-After".to_string(), retry.to_string()));
+        }
+    }
+    let body = format!(
+        r#"{{"error":{{"message":{},"type":"api_error","code":{}}}}}"#,
+        jsonutil::escape_json(&message),
+        jsonutil::escape_json(code)
+    );
+    conn.write_response(status, reason, &extra, body.as_bytes(), keep_alive)
+}
+
+fn max_response_bytes(state: &AppState) -> usize {
+    state.config.server.max_body_mb.saturating_mul(1024 * 1024).max(1024 * 1024)
+}
+
+fn sanitize_header_value(v: &str) -> String {
+    v.chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect()
+}
+
+fn reason_for(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        422 => "Unprocessable Entity",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Upstream Error",
+    }
+}
+
+fn upstream_error_headers(body: &[u8]) -> Vec<(String, String)> {
+    let ct = if jsonutil::looks_like_json_object(body) {
+        "application/json"
+    } else {
+        "text/plain"
+    };
+    vec![("Content-Type".into(), ct.into())]
+}
+
+fn error_response(
+    conn: &mut Conn,
+    keep_alive: bool,
+    status: u16,
+    err_type: &str,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let body = format!(
+        r#"{{"error":{{"message":{},"type":{},"code":{}}}}}"#,
+        jsonutil::escape_json(message),
+        jsonutil::escape_json(err_type),
+        jsonutil::escape_json(code)
+    );
+    let reason = reason_for(status);
+    conn.write_response(
+        status,
+        reason,
+        &[("Content-Type".into(), "application/json".into())],
+        body.as_bytes(),
+        keep_alive,
+    )
+}
+
+/// Stream a successful upstream response to the client as chunked
+/// `text/event-stream` (or whatever content type upstream chose).
+fn forward_stream(
+    conn: &mut Conn,
+    resp: upstream::UpstreamResponse,
+    keep_alive: bool,
+    via: &str,
+) -> std::io::Result<()> {
+    let content_type = resp
+        .header("content-type")
+        .unwrap_or("text/event-stream")
+        .to_string();
+    let cache_control = resp.header("cache-control").map(|s| s.to_string());
+    let mut extra = vec![("Content-Type".to_string(), content_type)];
+    if let Some(cc) = cache_control {
+        extra.push(("Cache-Control".to_string(), cc));
+    }
+
+    conn.write_stream_head(200, "OK", &extra, keep_alive)?;
+
+    let mut stream = resp.into_stream();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total: u64 = 0;
+    let pump = loop {
+        match std::io::Read::read(&mut stream, &mut buf) {
+            Ok(0) => break Ok(total),
+            Ok(n) => {
+                total += n as u64;
+                if let Err(e) = conn.write_chunk(&buf[..n]) {
+                    break Err(e);
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let curl_exit = stream.finish();
+
+    match pump {
+        Ok(_) if curl_exit == 0 => {
+            conn.finish_chunks()?;
+            log::info(&format!(
+                "streamed {total} bytes to client via {via}"
+            ));
+            Ok(())
+        }
+        Ok(_) => {
+            // Upstream died mid-stream after we already sent a 200: drop the
+            // connection without the terminating chunk so the client notices
+            // the truncation instead of treating it as complete.
+            log::warn(&format!(
+                "upstream stream ended abnormally (curl exit {curl_exit}) after {total} bytes; \
+                 aborting client stream via {via}"
+            ));
+            conn.abort_stream();
+            Ok(())
+        }
+        Err(e) => {
+            log::warn(&format!("client connection dropped mid-stream: {e}"));
+            conn.abort_stream();
+            Ok(())
+        }
+    }
+}
+

@@ -1,0 +1,93 @@
+# SimpleApi configuration — SAMPLE.
+#
+# Copy this file to `config.toml` and edit it for your providers:
+#
+#     cp config.example.toml config.toml
+#
+# `config.toml` is gitignored. API keys are NEVER stored here: every provider
+# reads its key from an environment variable named by `api_key_env`, e.g.
+#
+#     export DEEPSEEK_API_KEY=sk-...
+#
+# Run `simpleapi --check` to validate the file before starting.
+
+[server]
+# Address the gateway listens on. 127.0.0.1 keeps it local-only; use
+# 0.0.0.0:8080 only if you need LAN access (and put auth in front!).
+bind = "127.0.0.1:8080"
+
+# After a daily-quota-like error, skip that provider/model for this long
+# (seconds). 0 disables cooldowns.
+cooldown_secs = 3600
+
+# Per-attempt upstream timeout (seconds), applied to the whole attempt
+# including streaming responses.
+upstream_timeout_secs = 600
+
+# Maximum accepted request body size (megabytes).
+max_body_mb = 32
+
+# Optional: require clients to authenticate to the GATEWAY itself.
+# If set, clients must send `Authorization: Bearer <value>` where <value> is
+# the value of this environment variable.
+# gateway_api_key_env = "SIMPLEAPI_KEY"
+
+# ---------------------------------------------------------------------------
+# Providers: each has its own base URL and API-key environment variable.
+# ---------------------------------------------------------------------------
+
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+# Optional extra headers some providers require:
+[providers.openrouter.headers]
+HTTP-Referer = "https://github.com/ever-fun/SimpleApi"
+X-Title = "SimpleApi"
+
+[providers.groq]
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+
+[providers.cerebras]
+base_url = "https://api.cerebras.ai/v1"
+api_key_env = "CEREBRAS_API_KEY"
+
+[providers.github]
+base_url = "https://models.inference.ai.azure.com/v1"
+api_key_env = "GITHUB_TOKEN"
+
+# For providers whose key goes in a non-standard header:
+# [providers.gemini]
+# base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+# api_key_env = "GEMINI_API_KEY"
+# api_key_header = "x-goog-api-key"
+# api_key_prefix = ""
+
+# ---------------------------------------------------------------------------
+# Models: alias -> ordered fallback list of "provider:model" entries.
+#
+# The first entry is tried first. If it fails with a rate limit, a daily
+# quota, a server error, or a connection failure, the gateway automatically
+# tries the next entry, and so on.
+# ---------------------------------------------------------------------------
+
+[models]
+"deepseek-chat" = [
+  "deepseek:deepseek-chat",
+  "openrouter:deepseek/deepseek-chat-v3-0324",
+]
+
+"llama-3.3-70b" = [
+  "groq:llama-3.3-70b-versatile",
+  "cerebras:llama-3.3-70b",
+  "openrouter:meta-llama/llama-3.3-70b-instruct",
+]
+
+"gpt-4o" = [
+  "openrouter:openai/gpt-4o",
+  "github:gpt-4o",
+]
