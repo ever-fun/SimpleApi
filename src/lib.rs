@@ -12,6 +12,7 @@ pub mod handler;
 pub mod jsonutil;
 pub mod log;
 pub mod server;
+pub mod setup;
 pub mod upstream;
 
 use config::Config;

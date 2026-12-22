@@ -712,6 +712,93 @@ api_key_env = "IT_GW_A_KEY"
 }
 
 #[test]
+fn inline_api_key_used_when_no_env() {
+    // Provider configured with a pasted key directly in config.toml — no
+    // environment variable involved.
+    let a = start_mock(json_ok(200, "OK", BODY_OK_A));
+    std::env::remove_var("IT_INLINE_ONLY_KEY");
+
+    let cfg = format!(
+        r#"
+[providers.a]
+base_url = "http://{a}/"
+api_key = "inline-secret-123"
+
+[models]
+"m" = ["a:real-a"]
+"#,
+        a = a.addr,
+    );
+    let gw = start_gateway(&cfg);
+    let resp = post_chat(gw, r#"{"model":"m"}"#);
+    assert_eq!(status_of(&resp), 200, "resp: {resp}");
+    assert_eq!(a.hit_count(), 1);
+
+    let head = a.last_head().to_lowercase();
+    assert!(
+        head.contains("authorization: bearer inline-secret-123"),
+        "inline key must be sent, head: {head}"
+    );
+}
+
+#[test]
+fn env_key_overrides_inline_key() {
+    let a = start_mock(json_ok(200, "OK", BODY_OK_A));
+    std::env::set_var("IT_OVERRIDE_KEY", "from-env");
+
+    let cfg = format!(
+        r#"
+[providers.a]
+base_url = "http://{a}/"
+api_key = "from-config"
+api_key_env = "IT_OVERRIDE_KEY"
+
+[models]
+"m" = ["a:real-a"]
+"#,
+        a = a.addr,
+    );
+    let gw = start_gateway(&cfg);
+    let resp = post_chat(gw, r#"{"model":"m"}"#);
+    assert_eq!(status_of(&resp), 200, "resp: {resp}");
+
+    let head = a.last_head().to_lowercase();
+    assert!(head.contains("authorization: bearer from-env"), "head: {head}");
+    assert!(!head.contains("from-config"), "env must win, head: {head}");
+}
+
+#[test]
+fn provider_without_any_key_is_skipped_and_reported() {
+    let a = start_mock(json_ok(200, "OK", BODY_OK_A));
+    let b = start_mock(json_ok(200, "OK", BODY_OK_B));
+    std::env::remove_var("IT_NOKEY_AT_ALL");
+    std::env::set_var("IT_NOKEY_B_KEY", "kb");
+
+    let cfg = format!(
+        r#"
+[providers.a]
+base_url = "http://{a}/"
+api_key_env = "IT_NOKEY_AT_ALL"
+
+[providers.b]
+base_url = "http://{b}/"
+api_key_env = "IT_NOKEY_B_KEY"
+
+[models]
+"m" = ["a:real-a", "b:real-b"]
+"#,
+        a = a.addr,
+        b = b.addr,
+    );
+    let gw = start_gateway(&cfg);
+    let resp = post_chat(gw, r#"{"model":"m"}"#);
+    assert_eq!(status_of(&resp), 200, "resp: {resp}");
+    assert!(body_of(&resp).contains("resp-b"));
+    assert_eq!(a.hit_count(), 0, "keyless provider must not be called");
+    assert_eq!(b.hit_count(), 1);
+}
+
+#[test]
 fn keep_alive_serves_multiple_requests_per_connection() {
     let a = start_mock(json_ok(200, "OK", BODY_OK_A));
     std::env::set_var("IT_KA_A_KEY", "ka");

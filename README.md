@@ -31,8 +31,11 @@ client (OpenAI SDK)
   expires, so the alias automatically switches to the next provider.
 - **Model rewriting**: your alias is swapped for the real upstream model name
   on every attempt; the rest of the request body passes through untouched.
-- **Keys stay out of source control**: providers read API keys from
-  environment variables at request time; `config.toml` is gitignored.
+- **Your providers, your keys**: enter any OpenAI-compatible base URL and
+  API key yourself — via the interactive `simpleapi setup` wizard or by
+  editing the config — nothing is pre-listed. Keys stay out of source
+  control: inline `api_key` lives in the gitignored `config.toml`, or use
+  `api_key_env` environment variables.
 - **Zero third-party crates**: pure Rust standard library + the system
   `curl` for upstream HTTPS. `cargo build --offline` works; the supply chain
   is just your toolchain.
@@ -46,15 +49,19 @@ client (OpenAI SDK)
 ## Quick start
 
 ```bash
-# 1. Configure (the sample is focused on no-card FREE tiers)
-cp config.example.toml config.toml
-$EDITOR config.toml            # base URLs, aliases, fallback order
+# 1. Set up — the wizard asks for your provider's name, base URL, and API
+#    key, then helps you list your first model alias. Nothing is pre-listed;
+#    you enter everything yourself.
+cargo run --release -- setup       # writes/updates config.toml
 
-# 2. Provide API keys (environment variables, never committed)
+# ...or configure by hand:
+cp config.example.toml config.toml
+$EDITOR config.toml               # base URLs, keys, aliases, fallback order
+
+# 2. API keys: either inline `api_key = "..."` in config.toml (gitignored),
+#    or environment variables named by api_key_env (env wins when set):
 export GROQ_API_KEY=gsk_...
-export OPENROUTER_API_KEY=sk-or-...
-# ...one variable per provider, named by api_key_env in config.toml.
-# Providers without an exported key are simply skipped.
+# Providers without any usable key are simply skipped.
 
 # 3. Validate, build, run
 cargo run --release -- --check # prints the parsed config + missing keys
@@ -66,16 +73,33 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"gpt-oss-120b","messages":[{"role":"user","content":"hi"}]}'
 ```
 
+### Setup wizard
+
+`simpleapi setup` (same as `cargo run -- setup`) walks you through
+everything, prompting for:
+
+1. **provider** — name, base URL (any OpenAI-compatible endpoint), then the
+   API key pasted directly *or* an environment variable name;
+2. **model alias** — the name clients send as `model`, plus the ordered
+   `provider:model` fallback chain;
+3. repeats as often as you like — re-run it any time to add another provider
+   or alias to an existing `config.toml`.
+
+Each entry is validated against the real config parser before the file is
+saved, and the file stays gitignored — your keys never enter the repository.
+
 ### Free models
 
-`config.example.toml` ships with the no-credit-card free tiers known as of
-**December 2026** — Groq (gpt-oss / qwen3.8), OpenRouter `:free` models and
-its `openrouter/free` router, Google AI Studio's Gemini free tier, and
-NVIDIA's API Catalog credits. Free lists rotate often: verify current models
-and limits on each provider's console, and add your own `[providers.*]` /
-`[models]` entries — anything with a base URL + key works. Because each alias
-is an ordered fallback chain, hitting one provider's daily limit simply
-moves the request to the next free provider until the cooldown expires.
+Nothing is pre-listed: `config.example.toml` is a template with one
+placeholder provider plus **commented** reference blocks for the no-card
+free tiers known as of **December 2026** — Groq (gpt-oss / qwen3.8),
+OpenRouter `:free` models and its `openrouter/free` router, Google AI
+Studio's Gemini free tier, and NVIDIA's API Catalog credits. Free lists
+rotate often: verify current models and limits on each provider's console,
+then add your own `[providers.*]` / `[models]` entries — anything with a
+base URL + key works. Because each alias is an ordered fallback chain,
+hitting one provider's daily limit simply moves the request to the next
+free provider until the cooldown expires.
 
 Point your SDK at the gateway by overriding the base URL, e.g.:
 
@@ -109,7 +133,8 @@ integers, booleans, and arrays of strings. (Inline tables `{…}` and
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `base_url` | *(required)* | Provider root, e.g. `https://api.deepseek.com/v1` |
-| `api_key_env` | *(required)* | Env var holding the API key (read per request) |
+| `api_key` | *(unset)* | API key pasted directly into `config.toml` (the file is gitignored, so keys still never enter source control) |
+| `api_key_env` | *(unset)* | Env var holding the API key, read per request. **Either `api_key` or `api_key_env` is required.** When both are set, a non-empty environment variable wins |
 | `api_key_header` | `Authorization` | Header the key goes into |
 | `api_key_prefix` | `Bearer ` | Prefix before the key value (use `""` for raw-key headers) |
 | `[providers.<name>.headers]` | — | Extra static headers (strings), e.g. OpenRouter fields |
@@ -207,9 +232,12 @@ missing-key skipping, keep-alive, and gateway auth.
 
 ## Security
 
-- API keys are read from **environment variables only**; they never appear in
-  `config.toml`, logs, or the repository. `config.toml` is gitignored — do
-  not force-add it.
+- API keys never enter source control, whichever style you choose:
+  * `api_key_env = "..."` reads the key from **environment variables only**;
+  * `api_key = "..."` pastes it into `config.toml` itself — that file is
+    gitignored, so it is never committed (plaintext on disk; prefer
+    `api_key_env` on shared machines).
+  Keys never appear in logs.
 - The gateway binds `127.0.0.1` by default. If you bind `0.0.0.0`, set
   `gateway_api_key_env` and/or restrict access at the network level.
 - Header values from config/keys are sanitized (CR/LF stripped) before being
