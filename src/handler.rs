@@ -577,6 +577,10 @@ fn chat_completions(
                         extra.push(("Cache-Control".to_string(), cc));
                     }
                     extra.push(("X-Request-Id".to_string(), rid.to_string()));
+                    extra.push((
+                        "X-SimpleApi-Via".to_string(),
+                        sanitize_header_value(&via),
+                    ));
                     return conn.write_response(200, "OK", &extra, &up_body, keep_alive);
                 }
                 Ok((_, exit)) => {
@@ -842,6 +846,7 @@ fn forward_stream(
         extra.push(("Cache-Control".to_string(), cc));
     }
     extra.push(("X-Request-Id".to_string(), rid.to_string()));
+    extra.push(("X-SimpleApi-Via".to_string(), sanitize_header_value(via)));
 
     conn.write_stream_head(200, "OK", &extra, keep_alive)?;
 
