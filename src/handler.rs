@@ -17,6 +17,7 @@ use crate::upstream;
 pub struct AppState {
     config: std::sync::RwLock<Arc<Config>>,
     pub cooldown: Cooldown,
+    pub stats: crate::stats::Stats,
     /// Where the setup UI saves changes (and where reloads read from).
     config_path: std::path::PathBuf,
     /// Parse/load error from startup, surfaced by the setup UI until fixed.
@@ -32,6 +33,7 @@ impl AppState {
         AppState {
             config: std::sync::RwLock::new(Arc::new(config)),
             cooldown: Cooldown::new(),
+            stats: crate::stats::Stats::new(),
             config_path,
             config_error: std::sync::RwLock::new(config_error),
         }
@@ -232,6 +234,25 @@ fn dispatch(
                 keep_alive,
             )
         }
+        // Observability: per-provider attempts/errors/latency + cooldowns.
+        (Method::Get, "/stats") => {
+            if !authorized(req, state)? {
+                return unauthorized(conn, keep_alive);
+            }
+            let mut cds = std::collections::BTreeMap::new();
+            for (p, _m, secs) in state.cooldown.snapshot() {
+                let e = cds.entry(p).or_insert(0u64);
+                *e = (*e).max(secs);
+            }
+            let body = state.stats.snapshot_json(&cds);
+            conn.write_response(
+                200,
+                "OK",
+                &[("Content-Type".into(), "application/json".into())],
+                body.as_bytes(),
+                keep_alive,
+            )
+        }
         (Method::Get | Method::Post, _) | (Method::Other, _) => {
             let body = format!(
                 r#"{{"error":{{"message":{},"type":"invalid_request_error","code":"unknown_endpoint"}}}}"#,
@@ -348,6 +369,19 @@ fn list_models(conn: &mut Conn, state: &AppState, keep_alive: bool) -> std::io::
     )
 }
 
+/// Correlation ID for one chat request: returned as `X-Request-Id`, sent
+/// upstream, and prefixed to every log line of the request (traceability
+/// pattern borrowed from OmniRoute).
+fn new_request_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{nanos:x}-{:x}", N.fetch_add(1, Ordering::Relaxed))
+}
+
 /// The heart of the gateway: resolve the alias, then walk the fallback list
 /// until one upstream succeeds.
 fn chat_completions(
@@ -357,6 +391,8 @@ fn chat_completions(
     keep_alive: bool,
 ) -> std::io::Result<()> {
     let body = &req.body;
+    let rid = new_request_id();
+    state.stats.record_request();
 
     if !jsonutil::looks_like_json_object(body) {
         return error_response(
@@ -366,6 +402,7 @@ fn chat_completions(
             "invalid_request_error",
             "bad_request",
             "Request body must be a JSON object",
+            &rid,
         );
     }
     let Some(alias) = jsonutil::top_level_string(body, "model") else {
@@ -376,6 +413,7 @@ fn chat_completions(
             "invalid_request_error",
             "missing_model",
             "Request body is missing the top-level `model` field",
+            &rid,
         );
     };
     let stream = jsonutil::top_level_bool(body, "stream").unwrap_or(false);
@@ -397,6 +435,7 @@ fn chat_completions(
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            &rid,
         );
     };
 
@@ -414,6 +453,10 @@ fn chat_completions(
     } else {
         active
     };
+
+    // OpenAI reasoning-style `role: "developer"` messages are rewritten to
+    // `system` for cross-provider compatibility (pattern from OmniRoute).
+    let base_body = jsonutil::normalize_developer_roles(body);
 
     let started = Instant::now();
     let mut attempts: Vec<String> = Vec::new();
@@ -443,10 +486,11 @@ fn chat_completions(
                     )
                 };
                 log::warn(&format!(
-                    "attempt {}/{} skipped ({label}): {msg}",
+                    "[{rid}] attempt {}/{} skipped ({label}): {msg}",
                     idx + 1,
                     active.len()
                 ));
+                state.stats.record_attempt(&entry.provider, false, "no key", 0);
                 attempts.push(format!("{label}: {msg}"));
                 continue;
             }
@@ -454,9 +498,9 @@ fn chat_completions(
 
         // Rewrite the model field to the upstream model name for this attempt.
         let upstream_body = if entry.model != alias {
-            jsonutil::replace_top_level_string(body, "model", &entry.model)
+            jsonutil::replace_top_level_string(&base_body, "model", &entry.model)
         } else {
-            body.clone()
+            base_body.clone()
         };
 
         let url = upstream::join_url(&provider.base_url, CHAT_SUFFIX);
@@ -475,14 +519,19 @@ fn chat_completions(
             ));
         }
 
+        headers.push(format!("X-Request-Id: {rid}"));
+
         let attempt_started = Instant::now();
         let resp = match upstream::call(&url, &headers, &upstream_body, cfg.server.upstream_timeout_secs)
         {
             Ok(r) => r,
             Err(e) => {
                 let msg = format!("connection failure ({e})");
+                state
+                    .stats
+                    .record_attempt(&entry.provider, false, "connection failure", attempt_started.elapsed().as_millis());
                 log::warn(&format!(
-                    "attempt {}/{} failed for {label}: {msg}",
+                    "[{rid}] attempt {}/{} failed for {label}: {msg}",
                     idx + 1,
                     active.len()
                 ));
@@ -499,9 +548,12 @@ fn chat_completions(
                 attempt_started.elapsed().as_millis()
             );
             if stream {
+                state
+                    .stats
+                    .record_attempt(&entry.provider, true, "", attempt_started.elapsed().as_millis());
                 // Once upstream headers say 200 we are committed: streaming
                 // fallback only happens before any bytes are forwarded.
-                return forward_stream(conn, resp, keep_alive, &via);
+                return forward_stream(conn, resp, keep_alive, &via, &rid);
             }
             // Non-stream: buffer first so a truncated transfer can still fall
             // back to the next provider.
@@ -513,22 +565,29 @@ fn chat_completions(
             let limit = max_response_bytes(state);
             match resp.read_body(limit) {
                 Ok((up_body, 0)) => {
+                    state
+                        .stats
+                        .record_attempt(&entry.provider, true, "", attempt_started.elapsed().as_millis());
                     log::info(&format!(
-                        "forwarded {} bytes to client via {via}",
+                        "[{rid}] forwarded {} bytes to client via {via}",
                         up_body.len()
                     ));
                     let mut extra = vec![("Content-Type".to_string(), content_type)];
                     if let Some(cc) = cache_control {
                         extra.push(("Cache-Control".to_string(), cc));
                     }
+                    extra.push(("X-Request-Id".to_string(), rid.to_string()));
                     return conn.write_response(200, "OK", &extra, &up_body, keep_alive);
                 }
                 Ok((_, exit)) => {
                     let msg = format!(
                         "upstream body truncated (curl exit {exit}) after status {status}"
                     );
+                    state
+                        .stats
+                        .record_attempt(&entry.provider, false, "truncated response", attempt_started.elapsed().as_millis());
                     log::warn(&format!(
-                        "attempt {}/{} failed for {label}: {msg}",
+                        "[{rid}] attempt {}/{} failed for {label}: {msg}",
                         idx + 1,
                         active.len()
                     ));
@@ -537,8 +596,11 @@ fn chat_completions(
                 }
                 Err(upstream::ReadBodyError::TooLarge(_)) => {
                     let msg = format!("upstream response exceeds size limit ({limit} bytes)");
+                    state
+                        .stats
+                        .record_attempt(&entry.provider, false, "response too large", attempt_started.elapsed().as_millis());
                     log::warn(&format!(
-                        "attempt {}/{} failed for {label}: {msg}",
+                        "[{rid}] attempt {}/{} failed for {label}: {msg}",
                         idx + 1,
                         active.len()
                     ));
@@ -547,6 +609,9 @@ fn chat_completions(
                 }
                 Err(upstream::ReadBodyError::Io(e)) => {
                     let msg = format!("failed reading upstream response: {e}");
+                        state
+                            .stats
+                            .record_attempt(&entry.provider, false, "read error", attempt_started.elapsed().as_millis());
                     attempts.push(format!("{label}: {msg}"));
                     continue;
                 }
@@ -560,11 +625,17 @@ fn chat_completions(
             Ok(x) => x,
             Err(upstream::ReadBodyError::TooLarge(_)) => {
                 let msg = "upstream error response too large".to_string();
+                state
+                    .stats
+                    .record_attempt(&entry.provider, false, "error response too large", attempt_started.elapsed().as_millis());
                 attempts.push(format!("{label}: {msg}"));
                 continue;
             }
             Err(upstream::ReadBodyError::Io(e)) => {
                 let msg = format!("failed reading upstream response: {e}");
+                    state
+                        .stats
+                        .record_attempt(&entry.provider, false, "read error", attempt_started.elapsed().as_millis());
                 attempts.push(format!("{label}: {msg}"));
                 continue;
             }
@@ -587,8 +658,11 @@ fn chat_completions(
                 let msg = format!(
                     "quota-like error (HTTP {status}, cooling down for {cd}s)"
                 );
+                state
+                    .stats
+                    .record_attempt(&entry.provider, false, "quota exceeded", attempt_started.elapsed().as_millis());
                 log::warn(&format!(
-                    "attempt {}/{} failed for {label}: {msg}",
+                    "[{rid}] attempt {}/{} failed for {label}: {msg}",
                     idx + 1,
                     active.len()
                 ));
@@ -598,9 +672,13 @@ fn chat_completions(
                 // Request-shaped: return the upstream error to the client
                 // verbatim (status + body), no fallback.
                 log::warn(&format!(
-                    "upstream {label} rejected the request (HTTP {status}); returning error to client"
+                    "[{rid}] upstream {label} rejected the request (HTTP {status}); returning error to client"
                 ));
-                let headers_out = upstream_error_headers(&err_body);
+                state
+                    .stats
+                    .record_attempt(&entry.provider, false, "bad request", attempt_started.elapsed().as_millis());
+                let mut headers_out = upstream_error_headers(&err_body);
+                headers_out.push(("X-Request-Id".to_string(), rid.to_string()));
                 return conn.write_response(
                     status,
                     reason_for(status),
@@ -611,8 +689,11 @@ fn chat_completions(
             }
             other => {
                 let msg = format!("{} (HTTP {status})", other.label());
+                state
+                    .stats
+                    .record_attempt(&entry.provider, false, other.label(), attempt_started.elapsed().as_millis());
                 log::warn(&format!(
-                    "attempt {}/{} failed for {label}: {msg}",
+                    "[{rid}] attempt {}/{} failed for {label}: {msg}",
                     idx + 1,
                     active.len()
                 ));
@@ -630,6 +711,7 @@ fn chat_completions(
             "server_error",
             "internal_error",
             "No upstream attempts available",
+            &rid,
         );
     }
 
@@ -646,12 +728,13 @@ fn chat_completions(
         "All upstream attempts failed for model '{alias}': {detail}"
     );
     log::error(&format!(
-        "giving up on '{alias}' after {} attempt(s) in {}ms",
+        "[{rid}] giving up on '{alias}' after {} attempt(s) in {}ms",
         attempts.len(),
         started.elapsed().as_millis()
     ));
 
     let mut extra = vec![("Content-Type".to_string(), "application/json".to_string())];
+    extra.push(("X-Request-Id".to_string(), rid.to_string()));
     if quota_only {
         // Best-effort Retry-After: the longest remaining cooldown among entries.
         let retry = entries
@@ -719,6 +802,7 @@ fn error_response(
     err_type: &str,
     code: &str,
     message: &str,
+    rid: &str,
 ) -> std::io::Result<()> {
     let body = format!(
         r#"{{"error":{{"message":{},"type":{},"code":{}}}}}"#,
@@ -730,7 +814,10 @@ fn error_response(
     conn.write_response(
         status,
         reason,
-        &[("Content-Type".into(), "application/json".into())],
+        &[
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Request-Id".into(), rid.to_string()),
+        ],
         body.as_bytes(),
         keep_alive,
     )
@@ -743,6 +830,7 @@ fn forward_stream(
     resp: upstream::UpstreamResponse,
     keep_alive: bool,
     via: &str,
+    rid: &str,
 ) -> std::io::Result<()> {
     let content_type = resp
         .header("content-type")
@@ -753,6 +841,7 @@ fn forward_stream(
     if let Some(cc) = cache_control {
         extra.push(("Cache-Control".to_string(), cc));
     }
+    extra.push(("X-Request-Id".to_string(), rid.to_string()));
 
     conn.write_stream_head(200, "OK", &extra, keep_alive)?;
 
@@ -777,7 +866,7 @@ fn forward_stream(
         Ok(_) if curl_exit == 0 => {
             conn.finish_chunks()?;
             log::info(&format!(
-                "streamed {total} bytes to client via {via}"
+                "[{rid}] streamed {total} bytes to client via {via}"
             ));
             Ok(())
         }
@@ -786,14 +875,14 @@ fn forward_stream(
             // connection without the terminating chunk so the client notices
             // the truncation instead of treating it as complete.
             log::warn(&format!(
-                "upstream stream ended abnormally (curl exit {curl_exit}) after {total} bytes; \
+                "[{rid}] upstream stream ended abnormally (curl exit {curl_exit}) after {total} bytes; \
                  aborting client stream via {via}"
             ));
             conn.abort_stream();
             Ok(())
         }
         Err(e) => {
-            log::warn(&format!("client connection dropped mid-stream: {e}"));
+            log::warn(&format!("[{rid}] client connection dropped mid-stream: {e}"));
             conn.abort_stream();
             Ok(())
         }

@@ -62,6 +62,24 @@ impl Cooldown {
     }
 
     /// Drop expired entries (called occasionally to bound memory).
+    /// All active cooldowns as (provider, model, remaining_secs). The model
+    /// is `"*"` when `cooldown_scope = "provider"` (whole provider locked).
+    pub fn snapshot(&self) -> Vec<(String, String, u64)> {
+        let inner = self.inner.lock().expect("cooldown lock");
+        let now = Instant::now();
+        inner
+            .iter()
+            .filter(|(_, exp)| **exp > now)
+            .map(|(k, exp)| {
+                let parts: Vec<&str> = k.split('\u{0}').collect();
+                let provider = parts.first().copied().unwrap_or("").to_string();
+                let model = parts.get(1).copied().unwrap_or("").to_string();
+                let secs = exp.duration_since(now).as_secs();
+                (provider, model, secs)
+            })
+            .collect()
+    }
+
     pub fn purge_expired(&self) {
         let mut map = self.inner.lock().unwrap();
         map.retain(|_, until| *until > Instant::now());

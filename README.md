@@ -31,6 +31,14 @@ client (OpenAI SDK)
   expires, so the alias automatically switches to the next provider.
 - **Model rewriting**: your alias is swapped for the real upstream model name
   on every attempt; the rest of the request body passes through untouched.
+- **Cross-provider message compatibility**: OpenAI reasoning-style
+  `role: "developer"` messages are structurally normalized to `system`
+  before forwarding (content is never touched).
+- **Observability**: every chat response carries an `X-Request-Id` (also
+  forwarded upstream and prefixed to that request's log lines);
+  `GET /v1/stats` reports per-provider attempts, error breakdown, latency
+  percentiles and active cooldowns — rendered live in the setup UI's
+  "Gateway status" card.
 - **Your providers, your keys**: enter any OpenAI-compatible base URL and
   API key yourself — via the **web setup UI** (`simpleapi ui`), the
   terminal wizard (`simpleapi setup`), or by editing the config — nothing
@@ -128,6 +136,30 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
 
 (Any `api_key` string works unless you set `server.gateway_api_key_env`.)
 
+### Windows notes
+
+- The quick-start `curl` uses bash line continuations (`\`) — **cmd.exe
+  does not support them**, and copying a rendered URL can bring along
+  markdown `[text](url)` wrappers. Use these copy-paste-safe one-liners:
+
+  cmd.exe:
+
+  ```bat
+  curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"YOUR-ALIAS\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+  ```
+
+  PowerShell (single quotes keep the JSON literal):
+
+  ```powershell
+  curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"YOUR-ALIAS","messages":[{"role":"user","content":"hi"}]}'
+  ```
+
+- **Ctrl+C** stops the gateway cleanly (exit code 0 — no more
+  `STATUS_CONTROL_C_EXIT` from `cargo run`).
+- If `--check` reports `no models configured`, it now prints the providers
+  that *did* load first, so you can see your entries were saved — then add
+  the missing alias with `simpleapi ui`.
+
 ## Configuration reference
 
 `config.toml` is a small TOML subset: comments, `[table]` sections, strings,
@@ -207,7 +239,14 @@ Details:
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` (or `/chat/completions`) | Chat completions with fallback |
 | `GET` | `/v1/models` | Configured aliases (OpenAI list format) |
+| `GET` | `/v1/stats` | Per-provider attempts, error breakdown, latency p50/p95, active cooldowns |
 | `GET` | `/health` | Liveness probe |
+| `GET` | `/` or `/setup` | Web setup UI (providers, models, gateway status) |
+
+Every chat response (success or error) carries an **`X-Request-Id`**
+header; the same ID is forwarded to the upstream and prefixed to all of
+that request's log lines, so a slow or failing request can be traced end
+to end.
 
 ## Build, test, run
 
@@ -265,6 +304,16 @@ cross-origin rejection, no key material in state responses).
   `gateway_api_key_env` and/or restrict access at the network level.
 - Header values from config/keys are sanitized (CR/LF stripped) before being
   passed to `curl`.
+
+## Acknowledgements
+
+Design patterns for the observability layer (request-correlation IDs,
+per-provider latency/error telemetry, cooldown visibility) and the
+`developer` → `system` role normalization were inspired by studying
+[OmniRoute](https://github.com/ChrisCompton/omniroute) — a much larger
+TypeScript gateway with a dashboard, model combos, OAuth providers, MCP,
+and more. SimpleApi deliberately stays zero-dependency, std-only, and
+focused on being a small local free-model gateway.
 
 ## License
 

@@ -90,6 +90,45 @@ fn display_url(bind: &str) -> String {
     format!("http://{host_port}")
 }
 
+/// Clean Ctrl+C handling. Without this, pressing Ctrl+C on Windows makes
+/// cargo report a scary `STATUS_CONTROL_C_EXIT` (0xC000013A) and Unix kills
+/// the process with SIGINT mid-write. SIGINT is 2 on both unix and the
+/// Windows CRT.
+mod interrupt {
+    #[cfg(unix)]
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        fn write(fd: i32, buf: *const std::os::raw::c_void, count: usize) -> isize;
+        fn _exit(code: i32);
+    }
+    #[cfg(windows)]
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    extern "C" fn on_sigint(_sig: i32) {
+        #[cfg(unix)]
+        unsafe {
+            // write() is async-signal-safe; _exit avoids running atexit
+            // handlers that could deadlock if the signal landed mid-println.
+            let msg = b"\nsimpleapi: shutting down (Ctrl+C)\n";
+            write(1, msg.as_ptr() as *const std::os::raw::c_void, msg.len());
+            _exit(0);
+        }
+        #[cfg(windows)]
+        {
+            eprintln!("\nsimpleapi: shutting down (Ctrl+C)");
+            std::process::exit(0);
+        }
+    }
+
+    pub fn install() {
+        unsafe {
+            signal(2, on_sigint);
+        }
+    }
+}
+
 fn curl_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
@@ -103,6 +142,7 @@ fn curl_available() -> bool {
 
 fn main() {
     log::init();
+    interrupt::install();
     let start = Instant::now();
 
     let args = match parse_args() {
@@ -148,8 +188,29 @@ fn main() {
     let mut config = match Config::load(&args.config) {
         Ok(c) => c,
         Err(e) => {
+            // Incomplete-but-valid files (e.g. a provider with no model
+            // alias yet) still parse partially — show what DID load so the
+            // user can see their entries were saved.
+            if let Ok(src) = std::fs::read_to_string(&args.config) {
+                if let Ok(partial) = Config::parse_partial(&src) {
+                    eprintln!("config file: {} (incomplete)", args.config.display());
+                    eprintln!("  providers: {}", partial.providers.len());
+                    for (n, p) in &partial.providers {
+                        eprintln!("    - {n}: {}", p.base_url);
+                    }
+                    eprintln!("  model aliases: {}", partial.models.len());
+                    for (a, es) in &partial.models {
+                        let chain = es
+                            .iter()
+                            .map(|e| e.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        eprintln!("    - {a}: {chain}");
+                    }
+                }
+            }
             eprintln!("config error: {e}");
-            eprintln!("hint: run `simpleapi ui` and fix it with the web form, or edit the file");
+            eprintln!("hint: run `simpleapi ui` and add the missing entries with the web form, or edit the file");
             std::process::exit(2);
         }
     };
