@@ -902,3 +902,220 @@ X-Custom = "hello"
         "auth header must be forwarded, head: {head}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Built-in web setup UI
+// ---------------------------------------------------------------------------
+
+use simpleapi::handler::AppState;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn temp_config_path(tag: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "simpleapi-ui-e2e-{tag}-{}-{}.toml",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ))
+}
+
+/// Gateway backed by a real config FILE (so the setup UI can save + reload).
+fn start_gateway_file(config_toml: &str, tag: &str) -> (SocketAddr, PathBuf) {
+    std::env::set_var("NO_PROXY", "*");
+    std::env::set_var("no_proxy", "*");
+
+    let path = temp_config_path(tag);
+    std::fs::write(&path, config_toml).expect("write temp config");
+    let config = Config::parse(config_toml).expect("config parses");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gateway");
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(config, path.clone(), None);
+    thread::spawn(move || simpleapi::serve_state(listener, state));
+    (addr, path)
+}
+
+fn get_path(addr: SocketAddr, path: &str) -> String {
+    http_raw(
+        addr,
+        &format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn post_json(addr: SocketAddr, path: &str, body: &str) -> String {
+    http_raw(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn post_json_origin(addr: SocketAddr, path: &str, body: &str, origin: &str) -> String {
+    http_raw(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: t\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+#[test]
+fn ui_page_and_state_served_and_keys_never_leaked() {
+    let cfg = r#"
+[providers.a]
+base_url = "http://127.0.0.1:1/"
+api_key = "sk-should-never-appear-in-json"
+
+[models]
+"m" = ["a:model-x"]
+"#;
+    let (addr, path) = start_gateway_file(cfg, "page");
+
+    let page = get_path(addr, "/setup");
+    assert!(page.starts_with("HTTP/1.1 200"), "page: {page}");
+    assert!(page.contains("text/html"));
+    assert!(page.contains("/api/setup/provider"));
+
+    let root = get_path(addr, "/");
+    assert!(root.starts_with("HTTP/1.1 200"), "root: {root}");
+
+    let state = get_path(addr, "/api/setup/state");
+    assert!(state.starts_with("HTTP/1.1 200"), "state: {state}");
+    let body = body_of(&state);
+    assert!(body.contains("\"name\":\"a\""), "body: {body}");
+    assert!(body.contains("\"alias\":\"m\""), "body: {body}");
+    assert!(
+        !body.contains("sk-should-never-appear-in-json"),
+        "API key leaked in state: {body}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ui_add_provider_and_alias_hot_reload_without_restart() {
+    let a = start_mock(json_ok(200, "OK", BODY_OK_A));
+    let b = start_mock(json_ok(200, "OK", BODY_OK_B));
+
+    let cfg = format!(
+        r#"
+[providers.a]
+base_url = "http://{a}/"
+api_key = "ka"
+
+[models]
+"old" = ["a:real-a"]
+"#,
+        a = a.addr,
+    );
+    let (gw, path) = start_gateway_file(&cfg, "reload");
+
+    // Old alias works before any UI change.
+    let resp = post_chat(gw, r#"{"model":"old"}"#);
+    assert_eq!(status_of(&resp), 200, "resp: {resp}");
+
+    // Add a second provider + alias through the UI API.
+    let r = post_json(
+        gw,
+        "/api/setup/provider",
+        &format!(
+            r#"{{"name":"b","base_url":"http://{b}/","api_key":"kb"}}"#,
+            b = b.addr
+        ),
+    );
+    assert!(r.contains("HTTP/1.1 200"), "add provider: {r}");
+    assert!(r.contains("\"ok\":true"), "add provider: {r}");
+
+    let r = post_json(
+        gw,
+        "/api/setup/model",
+        r#"{"alias":"new","entries":["b:real-b"]}"#,
+    );
+    assert!(r.contains("HTTP/1.1 200"), "add model: {r}");
+    assert!(r.contains("\"ok\":true"), "add model: {r}");
+
+    // THE POINT: the new alias routes immediately — no restart.
+    let resp = post_chat(gw, r#"{"model":"new"}"#);
+    assert_eq!(status_of(&resp), 200, "hot-reload chat: {resp}");
+    assert!(body_of(&resp).contains("resp-b"), "body: {resp}");
+    assert_eq!(b.hit_count(), 1);
+
+    // State reflects both; the saved file contains both; no keys inside JSON.
+    let state = body_of(&get_path(gw, "/api/setup/state")).to_string();
+    assert!(state.contains("\"name\":\"b\""), "state: {state}");
+    assert!(state.contains("\"alias\":\"new\""), "state: {state}");
+    assert!(!state.contains("\"ka\"") && !state.contains("\"kb\""), "state: {state}");
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("api_key = \"kb\""), "file: {file}");
+
+    // Duplicate provider rejected cleanly.
+    let r = post_json(
+        gw,
+        "/api/setup/provider",
+        &format!(
+            r#"{{"name":"b","base_url":"http://{b}/","api_key":"kb2"}}"#,
+            b = b.addr
+        ),
+    );
+    assert!(r.contains("HTTP/1.1 400"), "duplicate must 400: {r}");
+
+    // Cross-origin POST rejected (CSRF guard).
+    let r = post_json_origin(
+        gw,
+        "/api/setup/model",
+        r#"{"alias":"evil","entries":["b:x"]}"#,
+        "http://evil.example",
+    );
+    assert!(r.contains("HTTP/1.1 403"), "cross-origin must 403: {r}");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ui_bootstrap_from_empty_config_to_working_chat() {
+    // No config file at all — exactly what a first-time user faces.
+    let b = start_mock(json_ok(200, "OK", BODY_OK_B));
+    std::env::set_var("NO_PROXY", "*");
+
+    let path = temp_config_path("bootstrap");
+    let _ = std::fs::remove_file(&path);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(Config::empty(), path.clone(), None);
+    thread::spawn(move || simpleapi::serve_state(listener, state));
+
+    // The page loads with zero configuration.
+    let page = get_path(addr, "/setup");
+    assert!(page.starts_with("HTTP/1.1 200"), "page: {page}");
+
+    // Add the first provider, then the first alias, then chat — all via UI.
+    let r = post_json(
+        addr,
+        "/api/setup/provider",
+        &format!(
+            r#"{{"name":"first","base_url":"http://{b}/","api_key":"k1"}}"#,
+            b = b.addr
+        ),
+    );
+    assert!(r.contains("\"ok\":true"), "first provider: {r}");
+
+    let r = post_json(
+        addr,
+        "/api/setup/model",
+        r#"{"alias":"hello","entries":["first:real-b"]}"#,
+    );
+    assert!(r.contains("\"ok\":true"), "first alias: {r}");
+
+    let resp = post_chat(addr, r#"{"model":"hello"}"#);
+    assert_eq!(status_of(&resp), 200, "bootstrap chat: {resp}");
+    assert!(body_of(&resp).contains("resp-b"), "body: {resp}");
+
+    // File exists on disk with both entries (ready for `simpleapi` next time).
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("[providers.first]") && file.contains("hello ="), "file: {file}");
+    let _ = std::fs::remove_file(&path);
+}

@@ -32,10 +32,11 @@ client (OpenAI SDK)
 - **Model rewriting**: your alias is swapped for the real upstream model name
   on every attempt; the rest of the request body passes through untouched.
 - **Your providers, your keys**: enter any OpenAI-compatible base URL and
-  API key yourself — via the interactive `simpleapi setup` wizard or by
-  editing the config — nothing is pre-listed. Keys stay out of source
-  control: inline `api_key` lives in the gitignored `config.toml`, or use
-  `api_key_env` environment variables.
+  API key yourself — via the **web setup UI** (`simpleapi ui`), the
+  terminal wizard (`simpleapi setup`), or by editing the config — nothing
+  is pre-listed. Keys stay out of source control: inline `api_key` lives
+  in the gitignored `config.toml`, or use `api_key_env` environment
+  variables.
 - **Zero third-party crates**: pure Rust standard library + the system
   `curl` for upstream HTTPS. `cargo build --offline` works; the supply chain
   is just your toolchain.
@@ -49,9 +50,11 @@ client (OpenAI SDK)
 ## Quick start
 
 ```bash
-# 1. Set up — the wizard asks for your provider's name, base URL, and API
-#    key, then helps you list your first model alias. Nothing is pre-listed;
-#    you enter everything yourself.
+# 1. Set up in your browser — forms for provider (name, base URL, API key)
+#    and model aliases. Nothing is pre-listed; changes apply live.
+cargo run --release -- ui          # open the printed URL (default :8080)
+
+# ...or the terminal wizard:
 cargo run --release -- setup       # writes/updates config.toml
 
 # ...or configure by hand:
@@ -73,20 +76,35 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"gpt-oss-120b","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-### Setup wizard
+### Web setup UI (recommended)
 
-`simpleapi setup` (same as `cargo run -- setup`) walks you through
-everything, prompting for:
+`simpleapi ui` (same as `cargo run -- ui`) starts the gateway and prints a
+URL — open it and fill everything in with forms instead of prompts:
 
-1. **provider** — name, base URL (any OpenAI-compatible endpoint), then the
-   API key pasted directly *or* an environment variable name;
-2. **model alias** — the name clients send as `model`, plus the ordered
-   `provider:model` fallback chain;
-3. repeats as often as you like — re-run it any time to add another provider
-   or alias to an existing `config.toml`.
+- **Provider card** — name, base URL, then either a pasted API key or an
+  environment-variable name; lists configured providers with their key
+  status (the key itself is never sent back to the browser).
+- **Model alias card** — the alias plus an ordered fallback chain built
+  from provider dropdowns and model-id fields, so the required
+  `provider:model` shape is impossible to get wrong; existing chains are
+  listed below.
+- **Next steps card** — `--check`, run, and a ready-to-paste `curl`
+  pre-filled with your alias.
 
-Each entry is validated against the real config parser before the file is
-saved, and the file stays gitignored — your keys never enter the repository.
+Every save writes `config.toml` (gitignored — keys stay out of source
+control) and **hot-reloads the running gateway**, so changes take effect
+immediately without a restart. The UI also starts when the config file is
+missing or has a syntax error — the page shows the problem — which makes it
+the recovery path too. Same-origin is enforced on the save endpoints (and
+`gateway_api_key_env`, if set, protects them like every other endpoint).
+
+### Terminal wizard
+
+`simpleapi setup` (same as `cargo run -- setup`) is the prompt-based
+alternative: provider name → base URL → key (or env var), then alias →
+fallback chain, repeating as often as you like. Every entry is validated
+against the real config parser before the file is saved. Both tools edit
+the same `config.toml`, so you can mix them freely.
 
 ### Free models
 
@@ -197,6 +215,9 @@ Details:
 cargo build --release        # binary at target/release/simpleapi
 cargo test                   # unit tests + end-to-end tests (mock upstreams)
 cargo run -- --check         # validate config without starting
+./target/release/simpleapi   # run the gateway
+./target/release/simpleapi ui   # web setup UI instead
+./target/release/simpleapi setup # terminal wizard instead
 ./target/release/simpleapi -c /path/to/config.toml
 ```
 
@@ -206,7 +227,9 @@ The integration tests in `tests/gateway.rs` exercise the real code path —
 real HTTP server, real `curl`, mock upstreams on loopback — covering: fallback
 on 429/5xx/connection failure, daily-quota cooldown skipping, 503+Retry-After,
 streaming SSE passthrough, request-model rewriting, bad-request short-circuit,
-missing-key skipping, keep-alive, and gateway auth.
+missing-key skipping, keep-alive, gateway auth, and the setup UI (page +
+save API, hot-reload without restart, bootstrap from an empty config,
+cross-origin rejection, no key material in state responses).
 
 ## Limitations & honest notes
 

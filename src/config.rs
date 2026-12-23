@@ -161,9 +161,36 @@ impl Config {
         Config::parse(&src)
     }
 
+    /// Strict parse: syntax + semantics, and the config must be complete
+    /// (at least one provider and one model) — what startup and the wizards
+    /// validate against.
     pub fn parse(src: &str) -> CfgResult<Config> {
+        let cfg = Config::parse_partial(src)?;
+        if cfg.providers.is_empty() {
+            return err("no providers configured — add at least one [providers.<name>] section");
+        }
+        if cfg.models.is_empty() {
+            return err("no models configured — add at least one entry under [models]");
+        }
+        Ok(cfg)
+    }
+
+    /// Lenient parse: syntax + semantics only. Mid-setup states (providers
+    /// with no models yet, or vice versa) are valid — used by the setup UI's
+    /// hot-reload so partial configs still apply.
+    pub fn parse_partial(src: &str) -> CfgResult<Config> {
         let flat = parse_toml(src)?;
         build_config(&flat)
+    }
+
+    /// A config with default server settings and no providers/models — used
+    /// by `simpleapi ui` before anything has been configured yet.
+    pub fn empty() -> Config {
+        Config {
+            server: ServerCfg::default(),
+            providers: BTreeMap::new(),
+            models: BTreeMap::new(),
+        }
     }
 }
 
@@ -450,13 +477,6 @@ fn build_config(flat: &BTreeMap<String, Val>) -> CfgResult<Config> {
                 ))
             }
         }
-    }
-
-    if providers.is_empty() {
-        return err("no providers configured — add at least one [providers.<name>] section");
-    }
-    if models.is_empty() {
-        return err("no models configured — add at least one entry under [models]");
     }
 
     Ok(Config {

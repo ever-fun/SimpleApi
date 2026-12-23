@@ -89,6 +89,39 @@ pub fn replace_top_level_string(body: &[u8], field: &str, new_value: &str) -> Ve
     out
 }
 
+/// Extract a top-level array-of-strings field (unescaped values).
+pub fn top_level_string_array(body: &[u8], field: &str) -> Option<Vec<String>> {
+    let (s, e) = top_level_value_span(body, field)?;
+    let raw = &body[s..e];
+    if raw.first() != Some(&b'[') || raw.last() != Some(&b']') || raw.len() < 2 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 1; // inside '['
+    let end = raw.len() - 1; // index of ']'
+    loop {
+        i = skip_ws(raw, i);
+        if i >= end || raw[i] == b']' {
+            break;
+        }
+        if raw[i] != b'"' {
+            return None; // only arrays of strings are accepted
+        }
+        let (val, after) = scan_string(raw, i)?;
+        out.push(unescape_json(val)?);
+        i = skip_ws(raw, after);
+        if i < end && raw[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if i < end {
+            return None; // junk between elements
+        }
+        break;
+    }
+    Some(out)
+}
+
 /// Does the body look like a JSON object?
 pub fn looks_like_json_object(body: &[u8]) -> bool {
     matches!(body.first(), Some(b'{'))

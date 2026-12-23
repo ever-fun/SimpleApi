@@ -13,6 +13,7 @@ pub mod jsonutil;
 pub mod log;
 pub mod server;
 pub mod setup;
+pub mod ui;
 pub mod upstream;
 
 use config::Config;
@@ -20,13 +21,19 @@ use handler::AppState;
 use std::net::TcpListener;
 use std::sync::Arc;
 
-/// Run the accept loop on an already-bound listener (used by `main` and by
-/// integration tests). Blocks forever.
+/// Run the accept loop on an already-bound listener with an in-memory config
+/// (used by integration tests). Blocks forever.
 pub fn serve(listener: TcpListener, config: Config) {
-    let state = Arc::new(AppState {
-        config: Arc::new(config),
-        cooldown: cooldown::Cooldown::new(),
-    });
+    serve_state(
+        listener,
+        AppState::new(config, std::path::PathBuf::from("config.toml"), None),
+    );
+}
+
+/// Run the accept loop with a fully constructed state (config path included,
+/// so the setup UI can save and hot-reload). Blocks forever.
+pub fn serve_state(listener: TcpListener, state: AppState) {
+    let state = Arc::new(state);
 
     let addr = listener.local_addr().expect("listener addr");
     log::info(&format!("listening on http://{addr}"));
@@ -52,7 +59,20 @@ pub fn serve(listener: TcpListener, config: Config) {
 
 /// Bind `config.server.bind` and serve. Returns only on a bind error.
 pub fn bind_and_serve(config: Config) -> std::io::Result<()> {
+    bind_and_serve_from(config, std::path::PathBuf::from("config.toml"), None)
+}
+
+/// Like [`bind_and_serve`], but remembers where the config lives (for the
+/// setup UI's save-and-reload) and any load error to surface in the UI.
+pub fn bind_and_serve_from(
+    config: Config,
+    config_path: std::path::PathBuf,
+    config_error: Option<String>,
+) -> std::io::Result<()> {
     let listener = server::bind(&config.server.bind)?;
-    serve(listener, config);
+    serve_state(
+        listener,
+        AppState::new(config, config_path, config_error),
+    );
     Ok(())
 }

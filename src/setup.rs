@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 
 use crate::config::Config;
 
-const HEADER: &str = "# SimpleApi configuration (created by `simpleapi setup`)\n";
+pub(crate) const HEADER: &str = "# SimpleApi configuration (created by `simpleapi setup`)\n";
 
 pub fn run(config_path: &Path) -> Result<(), String> {
     println!("SimpleApi setup wizard");
@@ -153,10 +153,17 @@ fn alias_flow(src: &mut String, config_path: &Path) -> Result<(), String> {
             }
             break v;
         };
+        // Build the example from the providers that actually exist, so the
+        // required `provider:` prefix is impossible to miss.
+        let known = provider_names(src);
+        let example = match known.first() {
+            Some(p) => format!("{p}:their-model-id, {p}:another-model-id"),
+            None => "their-provider:their-model-id".to_string(),
+        };
         let entries = loop {
-            let v = prompt(
-                "  fallback chain, provider:model, comma-separated\n    (e.g. myprovider:llama-3.3-70b, other:free-model)",
-            )?;
+            let v = prompt(&format!(
+                "  fallback chain: EVERY entry is provider:model (prefix required)\n    e.g. {example}"
+            ))?;
             let parts: Vec<String> = v
                 .split(',')
                 .map(|s| s.trim().to_string())
@@ -178,7 +185,9 @@ fn alias_flow(src: &mut String, config_path: &Path) -> Result<(), String> {
                         }
                     }
                     _ => {
-                        bad = Some(format!("`{p}` must look like provider:model"));
+                        bad = Some(format!(
+                            "`{p}` needs a provider prefix — write it as {example}"
+                        ));
                     }
                 }
             }
