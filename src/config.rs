@@ -98,7 +98,11 @@ impl Default for ServerCfg {
 #[derive(Debug, Clone)]
 pub struct ProviderCfg {
     pub base_url: String,
+    /// Env var that holds the API key (may be empty when `api_key` is used).
     pub api_key_env: String,
+    /// Inline API key stored directly in `config.toml` (gitignored). Used
+    /// when the env var is unset/empty — see [`ProviderCfg::resolved_key`].
+    pub api_key: Option<String>,
     /// Request header the API key is sent in (default `Authorization`).
     pub api_key_header: String,
     /// Prefix before the key value (default `Bearer `). Use `""` for providers
@@ -106,6 +110,24 @@ pub struct ProviderCfg {
     pub api_key_prefix: String,
     /// Extra static headers sent to this provider (e.g. OpenRouter fields).
     pub headers: BTreeMap<String, String>,
+}
+
+impl ProviderCfg {
+    /// The API key to use for a request: the environment variable wins when
+    /// it is set and non-empty (lets you rotate keys without editing config),
+    /// otherwise the inline `api_key` from `config.toml`.
+    pub fn resolved_key(&self) -> Option<String> {
+        if !self.api_key_env.is_empty() {
+            if let Ok(k) = std::env::var(&self.api_key_env) {
+                if !k.is_empty() {
+                    return Some(k);
+                }
+            }
+        }
+        self.api_key
+            .clone()
+            .filter(|k| !k.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,9 +320,15 @@ fn build_config(flat: &BTreeMap<String, Val>) -> CfgResult<Config> {
                 "providers.{name}.base_url must start with http:// or https:// (got `{base_url}`)"
             ));
         }
-        let api_key_env = get_str(flat, &["providers", &name, "api_key_env"])?.to_string();
-        if api_key_env.is_empty() {
-            return err(format!("providers.{name}.api_key_env must not be empty"));
+        let api_key_env = get_opt_str(flat, &["providers", &name, "api_key_env"])?
+            .unwrap_or("")
+            .to_string();
+        let api_key = get_opt_str(flat, &["providers", &name, "api_key"])?.map(str::to_string);
+        if api_key_env.is_empty() && api_key.as_deref().unwrap_or("").is_empty() {
+            return err(format!(
+                "providers.{name} needs a key: set `api_key = \"...\"` (stored in the gitignored \
+                 config.toml) or `api_key_env = \"ENV_VAR_NAME\"`"
+            ));
         }
         let api_key_header = get_opt_str(flat, &["providers", &name, "api_key_header"])?
             .unwrap_or("Authorization")
@@ -313,7 +341,8 @@ fn build_config(flat: &BTreeMap<String, Val>) -> CfgResult<Config> {
         for (parts, v) in sub_keys(flat, &["providers", &name]) {
             let strs: Vec<&str> = parts.iter().map(String::as_str).collect();
             match strs.as_slice() {
-                ["base_url"] | ["api_key_env"] | ["api_key_header"] | ["api_key_prefix"] => {}
+                ["base_url"] | ["api_key_env"] | ["api_key"] | ["api_key_header"]
+                | ["api_key_prefix"] => {}
                 ["headers", header_name] => match v {
                     Val::Str(s) => {
                         headers.insert(header_name.to_string(), s.clone());
@@ -326,7 +355,7 @@ fn build_config(flat: &BTreeMap<String, Val>) -> CfgResult<Config> {
                 },
                 other => {
                     return err(format!(
-                        "unknown config key `providers.{name}.{}` (known: base_url, \
+                        "unknown config key `providers.{name}.{}` (known: base_url, api_key, \
                          api_key_env, api_key_header, api_key_prefix, headers)",
                         other.join(".")
                     ))
@@ -339,6 +368,7 @@ fn build_config(flat: &BTreeMap<String, Val>) -> CfgResult<Config> {
             ProviderCfg {
                 base_url,
                 api_key_env,
+                api_key,
                 api_key_header,
                 api_key_prefix,
                 headers,

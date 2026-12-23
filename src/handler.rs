@@ -289,14 +289,24 @@ fn chat_completions(
         let provider = &state.config.providers[&entry.provider];
         let label = entry.to_string();
 
-        // API key comes from the environment at request time.
-        let api_key = match std::env::var(&provider.api_key_env) {
-            Ok(k) if !k.is_empty() => k,
-            _ => {
-                let msg = format!(
-                    "environment variable {} (provider {}) is not set",
-                    provider.api_key_env, entry.provider
-                );
+        // API key: env var first (when set), else the inline `api_key` from
+        // config.toml — resolved at request time.
+        let api_key = match provider.resolved_key() {
+            Some(k) => k,
+            None => {
+                let msg = if provider.api_key_env.is_empty() {
+                    format!("no API key configured for provider {}", entry.provider)
+                } else if provider.api_key.is_some() {
+                    format!(
+                        "no API key for provider {}: inline api_key is empty and {} is not set",
+                        entry.provider, provider.api_key_env
+                    )
+                } else {
+                    format!(
+                        "environment variable {} (provider {}) is not set",
+                        provider.api_key_env, entry.provider
+                    )
+                };
                 log::warn(&format!(
                     "attempt {}/{} skipped ({label}): {msg}",
                     idx + 1,
