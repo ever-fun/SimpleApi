@@ -14,14 +14,18 @@ simpleapi — local OpenAI-compatible API gateway with provider fallback
 USAGE:
     simpleapi [OPTIONS]
     simpleapi setup [OPTIONS]
+    simpleapi ui [OPTIONS]
 
 SUBCOMMANDS:
-    setup               Interactive wizard: add your own provider
-                        (base URL + API key) and model aliases to the
-                        config file — nothing is pre-listed
+    setup               Interactive terminal wizard: add providers and
+                        model aliases to the config file
+    ui                  Web setup UI: open http://127.0.0.1:8080/ in a
+                        browser and fill in providers/models with forms
+                        (works even when the config is missing/broken)
 
 OPTIONS:
     -c, --config <PATH>   Path to config file [default: config.toml]
+    -b, --bind <ADDR>     Override the listen address (e.g. 127.0.0.1:9090)
         --check           Validate the config (and curl), print a summary, exit
     -h, --help            Print this help
 ";
@@ -30,12 +34,16 @@ struct Args {
     config: PathBuf,
     check: bool,
     setup: bool,
+    ui: bool,
+    bind: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut config = PathBuf::from("config.toml");
     let mut check = false;
     let mut setup = false;
+    let mut ui = false;
+    let mut bind = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -45,8 +53,15 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--config requires a path".to_string())?;
                 config = PathBuf::from(p);
             }
+            "-b" | "--bind" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--bind requires an address like 127.0.0.1:8080".to_string())?;
+                bind = Some(p);
+            }
             "--check" => check = true,
             "setup" => setup = true,
+            "ui" => ui = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -58,7 +73,21 @@ fn parse_args() -> Result<Args, String> {
         config,
         check,
         setup,
+        ui,
+        bind,
     })
+}
+
+/// Human-friendly URL for a bind address (`0.0.0.0` → `127.0.0.1`).
+fn display_url(bind: &str) -> String {
+    let host_port = if bind.starts_with("0.0.0.0:") {
+        format!("127.0.0.1:{}", &bind["0.0.0.0:".len()..])
+    } else if bind.starts_with("[::]:") {
+        format!("127.0.0.1:{}", &bind["[::]:".len()..])
+    } else {
+        bind.to_string()
+    };
+    format!("http://{host_port}")
 }
 
 fn curl_available() -> bool {
@@ -84,7 +113,7 @@ fn main() {
         }
     };
 
-    // `simpleapi setup` works even when the config does not exist yet.
+    // `simpleapi setup` (terminal wizard) works even without a config file.
     if args.setup {
         if let Err(e) = simpleapi::setup::run(&args.config) {
             eprintln!("setup error: {e}");
@@ -93,13 +122,40 @@ fn main() {
         return;
     }
 
-    let config = match Config::load(&args.config) {
+    // `simpleapi ui` (web setup UI): starts even when the config is missing
+    // or broken — the page shows the problem and lets you add entries.
+    if args.ui {
+        let (mut config, config_error) = match Config::load(&args.config) {
+            Ok(c) => (c, None),
+            Err(e) => (Config::empty(), Some(e.to_string())),
+        };
+        if let Some(b) = &args.bind {
+            config.server.bind = b.clone();
+        }
+        println!("SimpleApi setup UI:  {}", display_url(&config.server.bind));
+        println!("config file:         {}", args.config.display());
+        if let Some(e) = &config_error {
+            println!("note: current config problem: {e}");
+        }
+        println!("press Ctrl+C to stop");
+        if let Err(e) = simpleapi::bind_and_serve_from(config, args.config.clone(), config_error) {
+            eprintln!("failed to bind: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let mut config = match Config::load(&args.config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("config error: {e}");
+            eprintln!("hint: run `simpleapi ui` and fix it with the web form, or edit the file");
             std::process::exit(2);
         }
     };
+    if let Some(b) = &args.bind {
+        config.server.bind = b.clone();
+    }
 
     if !curl_available() {
         eprintln!(
@@ -180,7 +236,8 @@ fn main() {
     }
 
     let bind = config.server.bind.clone();
-    if let Err(e) = simpleapi::bind_and_serve(config) {
+    // Pass the real config path so the setup UI can save + hot-reload.
+    if let Err(e) = simpleapi::bind_and_serve_from(config, args.config.clone(), None) {
         eprintln!("failed to bind {bind}: {e}");
         std::process::exit(1);
     }

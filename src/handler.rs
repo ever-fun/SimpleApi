@@ -10,12 +10,66 @@ use crate::cooldown::Cooldown;
 use crate::jsonutil;
 use crate::log;
 use crate::server::{Conn, Method, ReadError, Request};
+use crate::ui;
 use crate::upstream;
 
 /// Shared state for all connections.
 pub struct AppState {
-    pub config: Arc<Config>,
+    config: std::sync::RwLock<Arc<Config>>,
     pub cooldown: Cooldown,
+    /// Where the setup UI saves changes (and where reloads read from).
+    config_path: std::path::PathBuf,
+    /// Parse/load error from startup, surfaced by the setup UI until fixed.
+    config_error: std::sync::RwLock<Option<String>>,
+}
+
+impl AppState {
+    pub fn new(
+        config: Config,
+        config_path: std::path::PathBuf,
+        config_error: Option<String>,
+    ) -> AppState {
+        AppState {
+            config: std::sync::RwLock::new(Arc::new(config)),
+            cooldown: Cooldown::new(),
+            config_path,
+            config_error: std::sync::RwLock::new(config_error),
+        }
+    }
+
+    /// The current configuration (cheap `Arc` clone; refreshes after a
+    /// successful setup-UI save).
+    pub fn config(&self) -> Arc<Config> {
+        Arc::clone(&*self.config.read().expect("config lock"))
+    }
+
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+
+    pub fn config_error(&self) -> Option<String> {
+        self.config_error.read().expect("config_error lock").clone()
+    }
+
+    /// Re-read the config file from disk (called after the setup UI writes
+    /// it) so changes apply without restarting the gateway. Uses the lenient
+    /// parse: a config with providers but no models yet (or vice versa) is a
+    /// valid mid-setup state.
+    pub fn reload_config(&self) -> Result<(), String> {
+        let src = std::fs::read_to_string(&self.config_path)
+            .map_err(|e| format!("cannot read {}: {e}", self.config_path.display()))?;
+        match Config::parse_partial(&src) {
+            Ok(c) => {
+                *self.config.write().expect("config lock") = Arc::new(c);
+                *self.config_error.write().expect("config_error lock") = None;
+                Ok(())
+            }
+            Err(e) => {
+                *self.config_error.write().expect("config_error lock") = Some(e.0.clone());
+                Err(e.0)
+            }
+        }
+    }
 }
 
 const CHAT_SUFFIX: &str = "/chat/completions";
@@ -31,7 +85,8 @@ fn cooldown_key<'a>(scope: CooldownScope, provider: &'a str, model: &'a str) -> 
 }
 
 pub fn handle_conn(mut conn: Conn, state: Arc<AppState>) {
-    let max_body = state.config.server.max_body_mb.saturating_mul(1024 * 1024);
+    let cfg = state.config();
+    let max_body = cfg.server.max_body_mb.saturating_mul(1024 * 1024);
     // Idle keep-alive connections are reaped after 10 minutes.
     let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(600)));
 
@@ -118,6 +173,65 @@ fn dispatch(
             }
             chat_completions(conn, req, state, keep_alive)
         }
+        // Built-in setup UI (form page + JSON API that writes config.toml
+        // and hot-reloads this gateway).
+        (Method::Get, "/") | (Method::Get, "/setup") => {
+            if !authorized(req, state)? {
+                return unauthorized(conn, keep_alive);
+            }
+            conn.write_response(
+                200,
+                "OK",
+                &[("Content-Type".into(), "text/html; charset=utf-8".into())],
+                ui::page().as_bytes(),
+                keep_alive,
+            )
+        }
+        (Method::Get, "/api/setup/state") => {
+            if !authorized(req, state)? {
+                return unauthorized(conn, keep_alive);
+            }
+            let body = ui::state_json(state);
+            conn.write_response(
+                200,
+                "OK",
+                &[("Content-Type".into(), "application/json".into())],
+                body.as_bytes(),
+                keep_alive,
+            )
+        }
+        (Method::Post, "/api/setup/provider") | (Method::Post, "/api/setup/model") => {
+            if !authorized(req, state)? {
+                return unauthorized(conn, keep_alive);
+            }
+            if !same_origin(req) {
+                conn.write_response(
+                    403,
+                    "Forbidden",
+                    &[("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":false,"error":"cross-origin request rejected"}"#,
+                    keep_alive,
+                )?;
+                return Ok(());
+            }
+            let (status, body) = if normalized == "/api/setup/provider" {
+                ui::add_provider(state, &req.body)
+            } else {
+                ui::add_model(state, &req.body)
+            };
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                _ => "Internal Server Error",
+            };
+            conn.write_response(
+                status,
+                reason,
+                &[("Content-Type".into(), "application/json".into())],
+                body.as_bytes(),
+                keep_alive,
+            )
+        }
         (Method::Get | Method::Post, _) | (Method::Other, _) => {
             let body = format!(
                 r#"{{"error":{{"message":{},"type":"invalid_request_error","code":"unknown_endpoint"}}}}"#,
@@ -156,7 +270,8 @@ impl Request {
 
 /// Optional gateway-level bearer auth (`server.gateway_api_key_env`).
 fn authorized(req: &Request, state: &AppState) -> std::io::Result<bool> {
-    let Some(env_name) = state.config.server.gateway_api_key_env.as_ref() else {
+    let cfg = state.config();
+    let Some(env_name) = cfg.server.gateway_api_key_env.as_ref() else {
         return Ok(true);
     };
     let expected = match std::env::var(env_name) {
@@ -176,6 +291,25 @@ fn authorized(req: &Request, state: &AppState) -> std::io::Result<bool> {
     Ok(presented == Some(expected.as_str()))
 }
 
+/// Browser same-origin check for the setup API (CSRF guard). Requests
+/// without an `Origin` header (curl, tests) are allowed; browsers always
+/// send one on cross-origin and same-origin POSTs alike.
+fn same_origin(req: &Request) -> bool {
+    let (Some(origin), Some(host)) = (req.header("origin"), req.header("host")) else {
+        return true;
+    };
+    let origin_host = origin
+        .trim_end_matches('/')
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    fn strip_port(h: &str) -> &str {
+        // Strip only explicit default ports so :8080-style differences remain.
+        h.strip_suffix(":443").or_else(|| h.strip_suffix(":80")).unwrap_or(h)
+    }
+    origin_host == host || strip_port(origin_host) == strip_port(host)
+}
+
 fn unauthorized(conn: &mut Conn, keep_alive: bool) -> std::io::Result<()> {
     conn.write_response(
         401,
@@ -192,7 +326,8 @@ fn unauthorized(conn: &mut Conn, keep_alive: bool) -> std::io::Result<()> {
 fn list_models(conn: &mut Conn, state: &AppState, keep_alive: bool) -> std::io::Result<()> {
     let mut data = String::from("[");
     let mut first = true;
-    for alias in state.config.models.keys() {
+    let cfg = state.config();
+    for alias in cfg.models.keys() {
         if !first {
             data.push(',');
         }
@@ -245,7 +380,8 @@ fn chat_completions(
     };
     let stream = jsonutil::top_level_bool(body, "stream").unwrap_or(false);
 
-    let Some(entries) = state.config.models.get(&alias) else {
+    let cfg = state.config();
+    let Some(entries) = cfg.models.get(&alias) else {
         return error_response(
             conn,
             keep_alive,
@@ -254,8 +390,7 @@ fn chat_completions(
             "model_not_found",
             &format!(
                 "The model '{alias}' is not configured. Configured models: {}",
-                state
-                    .config
+                cfg
                     .models
                     .keys()
                     .cloned()
@@ -270,7 +405,7 @@ fn chat_completions(
     let active: Vec<&RouteEntry> = entries
         .iter()
         .filter(|e| {
-            let (cp, cm) = cooldown_key(state.config.server.cooldown_scope, &e.provider, &e.model);
+            let (cp, cm) = cooldown_key(cfg.server.cooldown_scope, &e.provider, &e.model);
             !state.cooldown.is_cooling(cp, cm)
         })
         .collect();
@@ -286,7 +421,7 @@ fn chat_completions(
 
     for (idx, entry) in active.iter().enumerate() {
         any_attempt = true;
-        let provider = &state.config.providers[&entry.provider];
+        let provider = &cfg.providers[&entry.provider];
         let label = entry.to_string();
 
         // API key: env var first (when set), else the inline `api_key` from
@@ -341,7 +476,7 @@ fn chat_completions(
         }
 
         let attempt_started = Instant::now();
-        let resp = match upstream::call(&url, &headers, &upstream_body, state.config.server.upstream_timeout_secs)
+        let resp = match upstream::call(&url, &headers, &upstream_body, cfg.server.upstream_timeout_secs)
         {
             Ok(r) => r,
             Err(e) => {
@@ -440,14 +575,14 @@ fn chat_completions(
         let failure = if curl_exit != 0 {
             Failure::Connection
         } else {
-            classify::classify_with(0, status, &err_body, &state.config.server.quota_patterns)
+            classify::classify_with(0, status, &err_body, &cfg.server.quota_patterns)
                 .unwrap_or(Failure::ServerError)
         };
 
         match failure {
             Failure::Quota => {
-                let cd = state.config.server.cooldown_secs;
-                let (cp, cm) = cooldown_key(state.config.server.cooldown_scope, &entry.provider, &entry.model);
+                let cd = cfg.server.cooldown_secs;
+                let (cp, cm) = cooldown_key(cfg.server.cooldown_scope, &entry.provider, &entry.model);
                 state.cooldown.penalize(cp, cm, cd);
                 let msg = format!(
                     "quota-like error (HTTP {status}, cooling down for {cd}s)"
@@ -522,7 +657,7 @@ fn chat_completions(
         let retry = entries
             .iter()
             .map(|e| {
-                let (cp, cm) = cooldown_key(state.config.server.cooldown_scope, &e.provider, &e.model);
+                let (cp, cm) = cooldown_key(cfg.server.cooldown_scope, &e.provider, &e.model);
                 state.cooldown.remaining_secs(cp, cm)
             })
             .max()
@@ -540,7 +675,7 @@ fn chat_completions(
 }
 
 fn max_response_bytes(state: &AppState) -> usize {
-    state.config.server.max_body_mb.saturating_mul(1024 * 1024).max(1024 * 1024)
+    state.config().server.max_body_mb.saturating_mul(1024 * 1024).max(1024 * 1024)
 }
 
 fn sanitize_header_value(v: &str) -> String {
