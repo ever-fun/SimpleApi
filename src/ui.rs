@@ -289,6 +289,13 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:6px;paddin
 </section>
 
 <section class="card wide">
+  <h2>Gateway status</h2>
+  <p class="hint">Live counters since start — attempts, errors, latency percentiles and
+  active cooldowns, from <code>GET /v1/stats</code>.</p>
+  <div id="statsbox" class="empty">loading&hellip;</div>
+</section>
+
+<section class="card wide">
   <h2>Next steps</h2>
   <div id="cfgerr"></div>
   <div class="steps">
@@ -387,6 +394,38 @@ function render(){
 async function refresh(){
   try { S = await api('/api/setup/state'); render(); }
   catch(e){ banner(false, 'Cannot reach gateway: ' + e.message); }
+  await refreshStats();
+}
+
+function renderStats(st){
+  let head = '<div class="muted" style="font-size:12.5px;margin-bottom:6px">uptime ' +
+    st.uptime_secs + 's &middot; chat requests ' + st.requests + '</div>';
+  if (!st.providers || !st.providers.length){
+    $('statsbox').innerHTML = head +
+      '<div class="empty">no upstream attempts yet — send a chat request, then Refresh</div>';
+    return;
+  }
+  let html = head + '<table><tr><th>Provider</th><th>OK / attempts</th><th>Errors</th>' +
+    '<th>Latency p50 / p95</th><th>Cooldown</th></tr>';
+  for (const p of st.providers){
+    const errs = Object.entries(p.errors || {}).map(([k,v]) => esc(k) + ' &times;' + v).join(', ') || '&mdash;';
+    const cd = p.cooldown_secs > 0
+      ? '<span class="chip" style="border-color:#d29922;color:#d29922">cooling ' + p.cooldown_secs + 's</span>'
+      : '&mdash;';
+    html += '<tr><td class="mono">' + esc(p.name) + '</td><td>' + p.ok + ' / ' + p.attempts +
+      '</td><td class="muted">' + errs + '</td><td class="mono">' + p.p50_ms + ' / ' + p.p95_ms +
+      'ms</td><td>' + cd + '</td></tr>';
+  }
+  html += '</table>';
+  $('statsbox').innerHTML = html;
+}
+
+async function refreshStats(){
+  try {
+    renderStats(await api('/v1/stats'));
+  } catch(e){
+    $('statsbox').innerHTML = '<div class="empty">stats unavailable: ' + esc(e.message) + '</div>';
+  }
 }
 
 document.querySelectorAll('input[name=km]').forEach(r => r.addEventListener('change', () => {

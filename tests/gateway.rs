@@ -1119,3 +1119,138 @@ fn ui_bootstrap_from_empty_config_to_working_chat() {
     assert!(file.contains("[providers.first]") && file.contains("hello ="), "file: {file}");
     let _ = std::fs::remove_file(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Observability (X-Request-Id, /v1/stats) and role normalization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn chat_responses_carry_request_id_and_stats_update() {
+    let a = start_mock(json_ok(200, "OK", BODY_OK_A));
+    let cfg = format!(
+        r#"
+[providers.a]
+base_url = "http://{a}/"
+api_key = "ka"
+
+[models]
+"m" = ["a:real-a"]
+"#,
+        a = a.addr,
+    );
+    let gw = start_gateway(&cfg);
+
+    // Stats before any traffic: empty but well-formed.
+    let s0 = get_path(gw, "/v1/stats");
+    assert!(s0.starts_with("HTTP/1.1 200"), "s0: {s0}");
+    assert!(body_of(&s0).contains(r#""requests":0"#), "s0: {s0}");
+
+    // Successful chat: X-Request-Id on the response, counters move.
+    let resp = post_chat(gw, r#"{"model":"m"}"#);
+    assert_eq!(status_of(&resp), 200, "resp: {resp}");
+    let lower = resp.to_lowercase();
+    assert!(lower.contains("x-request-id:"), "missing request id: {resp}");
+    let s1 = body_of(&get_path(gw, "/v1/stats")).to_string();
+    assert!(s1.contains(r#""requests":1"#), "s1: {s1}");
+    assert!(s1.contains(r#""name":"a""#), "s1: {s1}");
+    assert!(s1.contains(r#""ok":1"#), "s1: {s1}");
+    assert!(s1.contains(r#""attempts":1"#), "s1: {s1}");
+
+    // 404 (unknown model) also carries the header — errors are traceable too.
+    let resp404 = post_chat(gw, r#"{"model":"nope"}"#);
+    assert_eq!(status_of(&resp404), 404, "resp404: {resp404}");
+    assert!(
+        resp404.to_lowercase().contains("x-request-id:"),
+        "404 missing request id: {resp404}"
+    );
+
+    // Two different responses get different ids.
+    let id_of = |r: &str| -> String {
+        r.lines()
+            .find(|l| l.to_lowercase().starts_with("x-request-id:"))
+            .map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string())
+            .unwrap_or_default()
+    };
+    let id1 = id_of(&resp);
+    let id2 = id_of(&resp404);
+    assert!(!id1.is_empty() && id1 != id2, "ids: {id1:?} vs {id2:?}");
+}
+
+#[test]
+fn stats_expose_quota_cooldown_and_error_counts() {
+    let a = start_mock(json_ok(
+        429,
+        "Too Many Requests",
+        r#"{"error":{"message":"Daily quota exceeded. Try again tomorrow."}}"#,
+    ));
+    let b = start_mock(json_ok(200, "OK", BODY_OK_B));
+    let cfg = format!(
+        r#"
+[providers.quotaed]
+base_url = "http://{a}/"
+api_key = "ka"
+
+[providers.good]
+base_url = "http://{b}/"
+api_key = "kb"
+
+[models]
+"m" = ["quotaed:real-quota", "good:real-good"]
+"#,
+        a = a.addr,
+        b = b.addr,
+    );
+    let gw = start_gateway(&cfg);
+    let resp = post_chat(gw, r#"{"model":"m"}"#);
+    assert_eq!(status_of(&resp), 200, "fallback should succeed: {resp}");
+
+    let s = body_of(&get_path(gw, "/v1/stats")).to_string();
+    assert!(s.contains(r#""name":"quotaed""#), "s: {s}");
+    assert!(s.contains(r#""quota exceeded":1"#), "s: {s}");
+    assert!(s.contains(r#""name":"good""#), "s: {s}");
+    assert!(s.contains(r#""ok":1"#), "s: {s}");
+    // The quota cooldown is visible with a remaining duration.
+    assert!(
+        s.contains(r#""cooldown_secs":3600"#) || s.contains(r#""cooldown_secs":35"#),
+        "cooldown should be ~3600s: {s}"
+    );
+}
+
+#[test]
+fn developer_role_rewritten_before_forwarding() {
+    let a = start_mock(json_ok(200, "OK", BODY_OK_A));
+    let cfg = format!(
+        r#"
+[providers.a]
+base_url = "http://{a}/"
+api_key = "ka"
+
+[models]
+"m" = ["a:real-a"]
+"#,
+        a = a.addr,
+    );
+    let gw = start_gateway(&cfg);
+
+    let resp = post_chat(
+        gw,
+        r#"{"model":"m","messages":[{"role":"developer","content":"be brief"},{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "resp: {resp}");
+
+    let sent = String::from_utf8_lossy(&a.last_body()).into_owned();
+    assert!(
+        !sent.contains("\"developer\""),
+        "developer role leaked upstream: {sent}"
+    );
+    assert!(
+        sent.contains(r#"{"role":"system","content":"be brief"}"#),
+        "system role missing: {sent}"
+    );
+    assert!(
+        sent.contains(r#"{"role":"user","content":"hi"}"#),
+        "user role untouched: {sent}"
+    );
+    // Model rewrite still happens on the normalized body.
+    assert!(sent.contains(r#""model":"real-a""#), "model rewrite lost: {sent}");
+}

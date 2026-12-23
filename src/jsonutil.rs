@@ -89,6 +89,90 @@ pub fn replace_top_level_string(body: &[u8], field: &str, new_value: &str) -> Ve
     out
 }
 
+/// Normalize OpenAI reasoning-style `role: "developer"` messages to
+/// `"system"` (the role many OpenAI-compatible providers reject or mishandle).
+/// Structural: only the `role` field of objects inside the top-level
+/// `messages` array is touched — never string content. Returns the body
+/// unchanged if anything about the shape is unexpected.
+pub fn normalize_developer_roles(body: &[u8]) -> Vec<u8> {
+    let Some((ms, me)) = top_level_value_span(body, "messages") else {
+        return body.to_vec();
+    };
+    if ms >= me || body[ms] != b'[' {
+        return body.to_vec();
+    }
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut i = ms + 1;
+    let end = me - 1; // index of ']'
+    while i < end {
+        i = skip_ws(body, i);
+        if i >= end || body[i] == b']' {
+            break;
+        }
+        let (es, ee) = match scan_value(body, i) {
+            Some(x) => x,
+            None => return body.to_vec(),
+        };
+        if body.get(es) == Some(&b'{') {
+            if let Some(sp) = find_developer_role(body, es, ee) {
+                edits.push(sp);
+            }
+        }
+        i = skip_ws(body, ee);
+        if i < end && body[i] == b',' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if edits.is_empty() {
+        return body.to_vec();
+    }
+    let mut out = body.to_vec();
+    for (s, e) in edits.into_iter().rev() {
+        out.splice(s..e, b"\"system\"".iter().copied());
+    }
+    out
+}
+
+/// Within an object span `os..oe`, return the span of the `role` value iff
+/// it is the string `"developer"`. Only the object's own fields are walked —
+/// nested values (e.g. content parts) are skipped whole.
+fn find_developer_role(body: &[u8], os: usize, oe: usize) -> Option<(usize, usize)> {
+    let mut i = os + 1;
+    loop {
+        i = skip_ws(body, i);
+        if i >= oe || body[i] == b'}' {
+            return None;
+        }
+        if body[i] != b'"' {
+            return None;
+        }
+        let (key, after) = scan_string(body, i)?;
+        i = skip_ws(body, after);
+        if i >= oe || body[i] != b':' {
+            return None;
+        }
+        i = skip_ws(body, i + 1);
+        let (vs, ve) = scan_value(body, i)?;
+        if key == b"role" {
+            if body.get(vs) == Some(&b'"') && ve > vs + 1 && body[ve - 1] == b'"' {
+                let val = unescape_json(&body[vs + 1..ve - 1])?;
+                if val == "developer" {
+                    return Some((vs, ve));
+                }
+            }
+            return None; // role present but already a normal one
+        }
+        i = skip_ws(body, ve);
+        if i < oe && body[i] == b',' {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+}
+
 /// Extract a top-level array-of-strings field (unescaped values).
 pub fn top_level_string_array(body: &[u8], field: &str) -> Option<Vec<String>> {
     let (s, e) = top_level_value_span(body, field)?;
@@ -355,5 +439,49 @@ mod tests {
     fn not_json_returns_none() {
         assert!(top_level_string(b"hello", "model").is_none());
         assert!(top_level_bool(b"[1,2]", "stream").is_none());
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn developer_becomes_system() {
+        let b = br#"{"model":"m","messages":[{"role":"developer","content":"be brief"},{"role":"user","content":"hi"}]}"#;
+        let out = normalize_developer_roles(b);
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("\"developer\""), "{s}");
+        assert!(s.contains(r#"{"role":"system","content":"be brief"}"#), "{s}");
+        assert!(s.contains(r#"{"role":"user","content":"hi"}"#), "{s}");
+    }
+
+    #[test]
+    fn role_after_complex_field_still_found() {
+        let b = br#"{"model":"m","messages":[{"content":[{"type":"text","text":"x"}],"role":"developer"}]}"#;
+        let s = String::from_utf8(normalize_developer_roles(b)).unwrap();
+        assert!(s.contains(r#""role":"system""#), "{s}");
+        assert!(s.contains(r#""type":"text""#), "content untouched: {s}");
+    }
+
+    #[test]
+    fn untouched_when_no_developer_or_no_messages() {
+        let a = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        assert_eq!(normalize_developer_roles(a), a.to_vec());
+        let b = br#"{"model":"m","prompt":"role":"developer"}"#;
+        assert_eq!(normalize_developer_roles(b), b.to_vec());
+        // Text inside content is never touched.
+        let c = br#"{"model":"m","messages":[{"role":"user","content":"set role to \"developer\" now"}]}"#;
+        let s = String::from_utf8(normalize_developer_roles(c)).unwrap();
+        assert!(s.contains(r#"\"developer\""#), "content must stay: {s}");
+        assert!(s.contains(r#""role":"user""#), "{s}");
+    }
+
+    #[test]
+    fn malformed_messages_falls_back_to_original() {
+        let b = br#"{"model":"m","messages":[{"role":"developer",}"#;
+        assert_eq!(normalize_developer_roles(b), b.to_vec());
+        let c = br#"{"model":"m","messages":"not-an-array"}"#;
+        assert_eq!(normalize_developer_roles(c), c.to_vec());
     }
 }

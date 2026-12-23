@@ -13,6 +13,7 @@ pub mod jsonutil;
 pub mod log;
 pub mod server;
 pub mod setup;
+pub mod stats;
 pub mod ui;
 pub mod upstream;
 
