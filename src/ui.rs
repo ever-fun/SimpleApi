@@ -289,6 +289,17 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:6px;paddin
 </section>
 
 <section class="card wide">
+  <h2>Try it</h2>
+  <p class="hint">Send a real request through your fallback chain — no terminal or curl needed.</p>
+  <div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:10px">
+    <select id="tmodel" style="flex:0 1 260px;width:auto;min-width:200px;font-family:var(--mono)"></select>
+    <input id="tmsg" value="hi" style="flex:1 1 300px" placeholder="message to send">
+    <button type="button" onclick="sendTest()">Send test request</button>
+  </div>
+  <div id="tresult" class="empty">nothing sent yet</div>
+</section>
+
+<section class="card wide">
   <h2>Gateway status</h2>
   <p class="hint">Live counters since start — attempts, errors, latency percentiles and
   active cooldowns, from <code>GET /v1/stats</code>.</p>
@@ -357,6 +368,15 @@ function firstRowValues(){
 }
 
 function render(){
+  // Rebuild the provider dropdowns in existing fallback-chain rows — rows
+  // are created before the first state load, so without this they would
+  // keep showing "(add a provider first)" forever.
+  document.querySelectorAll('#mrows .row').forEach(row => {
+    const sel = row.children[0];
+    const cur = sel.value;
+    sel.innerHTML = providerOptions(S.providers.some(p => p.name === cur) ? cur : '');
+  });
+  fillTestModels();
   // providers
   if (!S.providers.length){
     $('plist').innerHTML = '<div class="empty">none yet — add your first provider above</div>';
@@ -386,15 +406,64 @@ function render(){
   // curl example
   const alias = S.models.length ? S.models[0].alias : 'YOUR-ALIAS';
   const origin = location.origin;
-  $('curl').textContent = 'curl ' + origin + '/v1/chat/completions \\\n' +
-    "  -H 'Content-Type: application/json' \\\n" +
-    "  -d '{\"model\":\"" + alias + "\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'";
+  const json = '{"model":"' + alias + '","messages":[{"role":"user","content":"hi"}]}';
+  if (/Win/i.test(navigator.userAgent || '')) {
+    // cmd.exe: double quotes, no single quotes, no backslash continuations.
+    $('curl').textContent = 'curl ' + origin + '/v1/chat/completions' +
+      ' -H "Content-Type: application/json"' +
+      ' -d "' + json.replace(/"/g, '\\"') + '"';
+  } else {
+    $('curl').textContent = 'curl ' + origin + '/v1/chat/completions' +
+      " -H 'Content-Type: application/json'" +
+      " -d '" + json + "'";
+  }
 }
 
 async function refresh(){
   try { S = await api('/api/setup/state'); render(); }
   catch(e){ banner(false, 'Cannot reach gateway: ' + e.message); }
   await refreshStats();
+}
+
+function fillTestModels(){
+  const el = $('tmodel');
+  if (!el) return;
+  const cur = el.value;
+  el.innerHTML = S.models.length
+    ? S.models.map(m => '<option value="' + esc(m.alias) + '"' + (m.alias === cur ? ' selected' : '') + '>' + esc(m.alias) + '</option>').join('')
+    : '<option value="">(add a model alias first)</option>';
+}
+
+async function sendTest(){
+  const model = $('tmodel').value;
+  if (!model){ banner(false, 'Add a model alias first — then pick it here.'); return; }
+  const box = $('tresult');
+  box.className = '';
+  box.innerHTML = 'sending\u2026';
+  const t0 = performance.now();
+  try {
+    const r = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({model: model, messages: [{role:'user', content: $('tmsg').value || 'hi'}]})
+    });
+    const ms = Math.round(performance.now() - t0);
+    const via = r.headers.get('x-simpleapi-via') || '';
+    const rid = r.headers.get('x-request-id') || '';
+    let text = '';
+    try {
+      const j = await r.json();
+      text = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content)
+        || (j.error && j.error.message) || JSON.stringify(j);
+    } catch(e) { text = '(could not parse response)'; }
+    const head = (r.ok ? '\u2713 ' : '\u2717 ') + r.status + ' \u00b7 ' + ms + 'ms';
+    const meta = (via ? ' \u00b7 via ' + esc(via) : '') + (rid ? ' \u00b7 id ' + esc(rid) : '');
+    box.innerHTML = '<div style="font-weight:600;color:' + (r.ok ? 'var(--ok)' : 'var(--err)') + '">' +
+      head + '</div>' + (meta ? '<div class="mono muted" style="font-size:12.5px">' + meta + '</div>' : '') +
+      '<pre>' + esc(String(text).slice(0, 1200)) + '</pre>';
+  } catch(e) {
+    box.innerHTML = '<div style="color:var(--err);font-weight:600">\u2717 ' + esc(e.message) + '</div>';
+  }
 }
 
 function renderStats(st){

@@ -57,32 +57,42 @@ client (OpenAI SDK)
 
 ## Quick start
 
+The whole setup is four browser steps — no curl, no TOML, no terminal
+after the first command:
+
+1. **Start the form UI** (once):
+
+   ```bash
+   cargo run --release -- ui
+   ```
+
+   Open the URL it prints (default `http://127.0.0.1:8080`).
+
+2. **Provider card** → name, base URL, API key → *Add provider*.
+3. **Model alias card** → alias + one or more `provider : model id` rows →
+   *Add model alias*.
+4. **Try it card** → *Send test request*. You get
+   `✓ 200 · 842ms · via AMD/DeepSeek-V4-Flash` plus the reply text —
+   proof the whole chain works. Done.
+
+`config.toml` is created for you (gitignored — keys stay on your machine).
+The program **finds it automatically**: current folder → folder of the
+program → any parent folder (up to 6 levels), so running `simpleapi` from
+`target\release` or anywhere inside the project still works. Use
+`-c path/to/config.toml` only when you want a specific file.
+
+### Optional terminal commands
+
 ```bash
-# 1. Set up in your browser — forms for provider (name, base URL, API key)
-#    and model aliases. Nothing is pre-listed; changes apply live.
-cargo run --release -- ui          # open the printed URL (default :8080)
-
-# ...or the terminal wizard:
-cargo run --release -- setup       # writes/updates config.toml
-
-# ...or configure by hand:
-cp config.example.toml config.toml
-$EDITOR config.toml               # base URLs, keys, aliases, fallback order
-
-# 2. API keys: either inline `api_key = "..."` in config.toml (gitignored),
-#    or environment variables named by api_key_env (env wins when set):
-export GROQ_API_KEY=gsk_...
-# Providers without any usable key are simply skipped.
-
-# 3. Validate, build, run
-cargo run --release -- --check # prints the parsed config + missing keys
-cargo run --release            # serves http://127.0.0.1:8080 by default
-
-# 4. Use it with any OpenAI client
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"gpt-oss-120b","messages":[{"role":"user","content":"hi"}]}'
+cargo run --release -- --check # validate + print the routing table
+cargo run --release            # gateway only (same config)
+cargo run --release -- setup   # prompt wizard instead of the form
+export GROQ_API_KEY=gsk_...    # only if you use api_key_env-style keys
 ```
+
+Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1` with
+`api_key` set to anything (unless you enabled `gateway_api_key_env`) —
+see *Windows notes* below for ready-made `curl` one-liners.
 
 ### Web setup UI (recommended)
 
@@ -165,6 +175,12 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
 `config.toml` is a small TOML subset: comments, `[table]` sections, strings,
 integers, booleans, and arrays of strings. (Inline tables `{…}` and
 `[[array-of-tables]]` are rejected with explanatory errors.)
+
+**Finding the file:** without `-c`, the lookup order is the current
+directory → the executable's directory → parent directories (up to 6
+levels). Whatever is found is printed at startup, so the path is always
+visible; if nothing is found, the error lists every place that was
+checked.
 
 ### `[server]`
 

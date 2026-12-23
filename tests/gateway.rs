@@ -1254,3 +1254,29 @@ api_key = "ka"
     // Model rewrite still happens on the normalized body.
     assert!(sent.contains(r#""model":"real-a""#), "model rewrite lost: {sent}");
 }
+
+#[test]
+fn via_header_names_serving_provider() {
+    let a = start_mock(json_ok(200, "OK", BODY_OK_A));
+    let cfg = format!(
+        r#"
+[providers.a]
+base_url = "http://{a}/"
+api_key = "ka"
+
+[models]
+"m" = ["a:real-a"]
+"#,
+        a = a.addr,
+    );
+    let gw = start_gateway(&cfg);
+    let resp = post_chat(gw, r#"{"model":"m"}"#);
+    assert_eq!(status_of(&resp), 200, "resp: {resp}");
+    let via = resp
+        .lines()
+        .find(|l| l.to_lowercase().starts_with("x-simpleapi-via:"))
+        .expect("X-SimpleApi-Via header missing")
+        .to_string();
+    assert!(via.contains("a/real-a"), "via: {via}");
+    assert!(via.contains("attempt 1"), "via: {via}");
+}
